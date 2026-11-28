@@ -43,6 +43,28 @@ public class HttpRequestDecoderImplTest {
     }
 
     @Test
+    public void readsFragmentedHeaderLinesDirectlyIntoTheRequest() throws Exception {
+        HttpRequestDecoderImpl decoder = decoder();
+        assertFalse(decoder.doDecode(StandardCharsets.US_ASCII.encode(
+                "GET /notes%20and+more HTTP/1.1\r\nX-Label: first\r\nX-Empty: \r")).getKey());
+        assertTrue(decoder.doDecode(StandardCharsets.US_ASCII.encode(
+                "\nX-Label:   last: value  \r\nHost: localhost\r\n\r\n")).getKey());
+        assertEquals("/notes and+more", decoder.getRequest().getUri());
+        assertEquals("last: value", decoder.getRequest().getHeader("x-label"));
+        assertEquals("", decoder.getRequest().getHeader("X-Empty"));
+        assertEquals("localhost", decoder.getRequest().getHeader("Host"));
+    }
+
+    @Test
+    public void readsARequestLineWithoutHeaderFields() throws Exception {
+        HttpRequestDecoderImpl decoder = decoder();
+        assertTrue(decoder.doDecode(StandardCharsets.US_ASCII.encode("GET /plain+path HTTP/1.0\r\n\r\n")).getKey());
+        assertEquals("/plain+path", decoder.getRequest().getUri());
+        assertEquals(HttpVersion.HTTP_1_0, decoder.getRequest().getHttpVersion());
+        assertTrue(decoder.getRequest().getHeaderMap().isEmpty());
+    }
+
+    @Test
     public void versionFollowsTheRequestLineAndReplacementHeaders() throws Exception {
         HttpRequestDecoderImpl decoder = decoder();
         decoder.doDecode(StandardCharsets.US_ASCII.encode("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"));

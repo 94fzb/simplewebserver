@@ -98,13 +98,7 @@ public class HttpRequestDecoderImpl implements HttpRequestDeCoder {
                 //没有 SPLIT，请求头部分不完整，需要继续等待，且已处理 byteBuffer，返回0
                 return new AbstractMap.SimpleEntry<>(false, ByteBuffer.allocate(0));
             }
-            String httpHeader = new String(BytesUtil.subBytes(inputBytes, 0, idx));
-            String[] headerArr = httpHeader.split(CRLF);
-            //parse http method
-            request.method = HttpMethod.parseHttpMethodByRequestLine(headerArr[0]);
-            // parse HttpHeader
-            request.requestHeaderStr = httpHeader;
-            parseProtocolHeader(headerArr);
+            parseProtocolHeader(new String(inputBytes, 0, idx));
             // parse body
             int headerByteLength = SPLIT.getBytes().length + idx;
             byte[] requestBody = BytesUtil.subBytes(inputBytes, headerByteLength, inputBytes.length - headerByteLength);
@@ -165,11 +159,16 @@ public class HttpRequestDecoderImpl implements HttpRequestDeCoder {
         return 0;
     }
 
-    private void parseProtocolHeader(String[] headerArr) throws Exception {
-        //
+    private void parseProtocolHeader(String header) throws Exception {
+        int lineEnd = header.indexOf(CRLF);
+        if (lineEnd < 0) {
+            lineEnd = header.length();
+        }
+        String requestLine = header.substring(0, lineEnd);
+        request.method = HttpMethod.parseHttpMethodByRequestLine(requestLine);
+        request.requestHeaderStr = header;
         request.header.clear();
-        String pHeader = headerArr[0];
-        String[] protocolHeaderArr = pHeader.split(" ");
+        String[] protocolHeaderArr = requestLine.split(" ");
         request.recordHttpVersion(protocolHeaderArr);
         String tUrl = request.uri = protocolHeaderArr[1];
         // just for some proxy-client
@@ -191,10 +190,13 @@ public class HttpRequestDecoderImpl implements HttpRequestDeCoder {
             request.queryStr = "";
         }
         request.paramMap = HttpQueryStringUtils.parseUrlEncodedStrToMap(request.queryStr);
-        // 先得到请求头信息
-        for (int i = 1; i < headerArr.length; i++) {
-            Map<String, String> stringStringMap = dealRequestHeaderString(headerArr[i]);
-            request.header.putAll(stringStringMap);
+        while (lineEnd < header.length()) {
+            int lineStart = lineEnd + CRLF.length();
+            lineEnd = header.indexOf(CRLF, lineStart);
+            if (lineEnd < 0) {
+                lineEnd = header.length();
+            }
+            putHeaderField(header, lineStart, lineEnd);
         }
         request.uri = handleRequestUri(request.uri);
         if (getContentLength() > getRequest().getRequestConfig().getMaxRequestBodySize()) {
@@ -223,15 +225,15 @@ public class HttpRequestDecoderImpl implements HttpRequestDeCoder {
         return Long.parseLong(ObjectUtil.requireNonNullElse(request.getHeader("Content-Length"), "0"));
     }
 
-    private static Map<String, String> dealRequestHeaderString(String str) {
-        int delimiterIndex = str.indexOf(": ");
-        Map<String, String> map = new HashMap<>();
-        if (delimiterIndex != -1) {
-            String key = str.substring(0, delimiterIndex);
-            String value = str.substring(delimiterIndex + 2).trim();
-            map.put(key, value);
+    private void putHeaderField(String header, int start, int end) {
+        for (int i = start; i + 1 < end; i++) {
+            if (header.charAt(i) == ':' && header.charAt(i + 1) == ' ') {
+                String key = header.substring(start, i);
+                String value = header.substring(i + 2, end).trim();
+                request.header.put(key, value);
+                return;
+            }
         }
-        return map;
     }
 
     public static String getFileExtension(String filename) {

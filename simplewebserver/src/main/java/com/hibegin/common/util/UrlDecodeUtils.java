@@ -10,7 +10,7 @@ public class UrlDecodeUtils {
     }
 
     private static String decodePercentOnly(String encoded, Charset charset) {
-        if (encoded == null) return null;
+        if (encoded == null || encoded.indexOf('%') < 0) return encoded;
 
         ByteArrayOutputStream byteBuffer = new ByteArrayOutputStream();
         StringBuilder result = new StringBuilder();
