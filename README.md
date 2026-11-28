@@ -42,7 +42,7 @@
 <dependency>
     <groupId>com.hibegin</groupId>
     <artifactId>simplewebserver</artifactId>
-    <version>4.1.17</version>
+    <version>4.2.0</version>
 </dependency>
 ```
 ### 示例代码
