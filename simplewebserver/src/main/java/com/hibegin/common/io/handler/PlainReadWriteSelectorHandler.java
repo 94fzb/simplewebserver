@@ -1,6 +1,5 @@
 package com.hibegin.common.io.handler;
 
-import com.hibegin.common.util.BytesUtil;
 import com.hibegin.common.util.LoggerUtil;
 
 import java.io.EOFException;
@@ -70,7 +69,7 @@ public class PlainReadWriteSelectorHandler implements ReadWriteSelectorHandler {
             }
             if (length != -1) {
                 ByteBuffer byteBuffer = ByteBuffer.allocate(length);
-                byteBuffer.put(BytesUtil.subBytes(requestBB.array(), 0, length));
+                byteBuffer.put(requestBB.array(), 0, length);
                 flushRequestBB(length);
                 //System.out.println("bufferAllocator = " + bufferAllocator.currentSize());
                 return byteBuffer;

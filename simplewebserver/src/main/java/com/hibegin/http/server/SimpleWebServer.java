@@ -127,8 +127,16 @@ public class SimpleWebServer implements ISocketServer, ReadWriteSelectorHandlerB
                         if (key.isValid() && key.isAcceptable()) {
                             ServerSocketChannel server = (ServerSocketChannel) key.channel();
                             SocketChannel channel = server.accept();
-                            channel.configureBlocking(false);
-                            channel.register(selector, SelectionKey.OP_READ);
+                            if (channel != null) {
+                                try {
+                                    channel.socket().setTcpNoDelay(true);
+                                    channel.configureBlocking(false);
+                                    channel.register(selector, SelectionKey.OP_READ);
+                                } catch (IOException e) {
+                                    channel.close();
+                                    throw e;
+                                }
+                            }
                         } else if (key.isValid() && key.isReadable()) {
                             httpRequestMessageHandler.doRead((SocketChannel) key.channel(), key);
                         }

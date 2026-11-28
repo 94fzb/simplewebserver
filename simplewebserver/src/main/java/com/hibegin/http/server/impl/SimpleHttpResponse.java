@@ -423,7 +423,12 @@ public class SimpleHttpResponse implements HttpResponse {
                 send(new byte[0]);
                 return;
             }
-            byte[] bytes = new byte[RESPONSE_BYTES_BLANK_SIZE];
+            int bufferSize = RESPONSE_BYTES_BLANK_SIZE;
+            if (bodyLength >= 0) {
+                // A small gzip response can be longer than its uncompressed body.
+                bufferSize = (int) Math.min(RESPONSE_BYTES_BLANK_SIZE, Math.max(4096L, bodyLength));
+            }
+            byte[] bytes = new byte[bufferSize];
             int length;
             while ((length = inputStream.read(bytes)) != -1) {
                 if (chunked) {
