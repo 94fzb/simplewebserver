@@ -15,10 +15,36 @@ import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class SimpleHttpResponseStatusTest {
+
+    @Test
+    public void smallTextWritesTheHeaderAndUtf8BodyTogether() {
+        CapturingHandler handler = new CapturingHandler();
+        SimpleHttpResponse response = new SimpleHttpResponse(request(serverConfig(), handler), new ResponseConfig());
+        response.renderText("你好");
+
+        assertEquals(1, handler.writes);
+        assertTrue(handler.response().contains("Content-Length: 6\r\n"));
+        assertTrue(new String(handler.outputStream.toByteArray(), StandardCharsets.UTF_8).endsWith("\r\n\r\n你好"));
+    }
+
+    @Test
+    public void smallHeadSendsOnlyTheHeaderAndHonorsConnectionClose() {
+        CapturingHandler handler = new CapturingHandler();
+        SimpleHttpResponse response = new SimpleHttpResponse(
+                request(serverConfig(), handler, HttpMethod.HEAD), new ResponseConfig());
+        response.addHeader("Connection", "close");
+        response.renderText("hello");
+
+        assertEquals(1, handler.writes);
+        assertTrue(handler.response().contains("Content-Length: 5\r\n"));
+        assertTrue(handler.response().endsWith("\r\n\r\n"));
+        assertTrue(handler.closed);
+    }
 
     @Test
     public void notModifiedHasNoRedirectHeadersOrBody() {
@@ -123,9 +149,12 @@ public class SimpleHttpResponseStatusTest {
 
     private static class CapturingHandler implements ReadWriteSelectorHandler {
         private final ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        private int writes;
+        private boolean closed;
 
         @Override
         public void handleWrite(ByteBuffer byteBuffer) {
+            writes++;
             byte[] bytes = new byte[byteBuffer.remaining()];
             byteBuffer.get(bytes);
             outputStream.write(bytes, 0, bytes.length);
@@ -138,6 +167,7 @@ public class SimpleHttpResponseStatusTest {
 
         @Override
         public void close() {
+            closed = true;
         }
 
         @Override

@@ -47,6 +47,8 @@ public class SimpleHttpRequest extends BaseLockObject implements HttpRequest {
     private Map<String, UploadedFile> uploadedFiles;
     protected File tmpRequestBodyFile;
     protected String requestHeaderStr;
+    private String versionHeader;
+    private HttpVersion httpVersion = HttpVersion.HTTP_1_0;
     protected InputStream inputStream;
     private Cookie[] cookies;
     private HttpSession session;
@@ -468,22 +470,21 @@ public class SimpleHttpRequest extends BaseLockObject implements HttpRequest {
         return ObjectUtil.requireNonNullElse(contextPath, "");
     }
 
+    void recordHttpVersion(String[] requestLine) {
+        httpVersion = requestLine.length > 2 && HttpVersion.HTTP_1_1.getValue().equals(requestLine[2])
+                ? HttpVersion.HTTP_1_1 : HttpVersion.HTTP_1_0;
+        versionHeader = requestHeaderStr;
+    }
+
     @Override
     public HttpVersion getHttpVersion() {
-        if (requestHeaderStr != null) {
-            String[] tempArr = requestHeaderStr.split("\r\n");
-            if (tempArr.length > 0) {
-                if (tempArr[0].split(" ").length > 2) {
-                    String version = tempArr[0].split(" ")[2];
-                    if (Objects.equals(version, HttpVersion.HTTP_1_0.getValue())) {
-                        return HttpVersion.HTTP_1_0;
-                    }
-                    if (Objects.equals(version, HttpVersion.HTTP_1_1.getValue())) {
-                        return HttpVersion.HTTP_1_1;
-                    }
-                }
-            }
+        // Subclasses can supply or replace the raw header without using the decoder.
+        if (versionHeader != requestHeaderStr) {
+            String header = requestHeaderStr == null ? "" : requestHeaderStr;
+            int end = header.indexOf("\r\n");
+            String line = end < 0 ? header : header.substring(0, end);
+            recordHttpVersion(line.split(" "));
         }
-        return HttpVersion.HTTP_1_0;
+        return httpVersion;
     }
 }

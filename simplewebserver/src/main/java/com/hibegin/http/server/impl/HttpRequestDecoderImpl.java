@@ -170,6 +170,7 @@ public class HttpRequestDecoderImpl implements HttpRequestDeCoder {
         request.header.clear();
         String pHeader = headerArr[0];
         String[] protocolHeaderArr = pHeader.split(" ");
+        request.recordHttpVersion(protocolHeaderArr);
         String tUrl = request.uri = protocolHeaderArr[1];
         // just for some proxy-client
         if (tUrl.startsWith(request.getScheme() + "://")) {

@@ -28,6 +28,7 @@ import java.util.logging.Logger;
 public class SimpleHttpResponse implements HttpResponse {
 
     protected static final int RESPONSE_BYTES_BLANK_SIZE = 4096 * 256;
+    private static final int SMALL_RESPONSE_LIMIT = 4096;
     private static final String CRLF = "\r\n";
     private static final Logger LOGGER = LoggerUtil.getLogger(SimpleHttpResponse.class);
     private static final List<String> textContentTypes = Arrays.asList(
@@ -224,7 +225,13 @@ public class SimpleHttpResponse implements HttpResponse {
         if (ext != null && !ext.isEmpty()) {
             trySetResponseContentType(MimeTypeUtil.getMimeStrByExt(ext));
         }
-        if (body != null && body.length > 0) {
+        // Response adapters consume the header and body separately through their send overrides.
+        if (getClass() == SimpleHttpResponse.class && body != null && body.length > 0
+                && body.length <= SMALL_RESPONSE_LIMIT && !isBodyForbidden(code) && !isGzip()) {
+            putHeader("Content-Length", Integer.toString(body.length));
+            byte[] headers = wrapperBaseResponseHeader(code);
+            send(request.getMethod() == HttpMethod.HEAD ? headers : BytesUtil.mergeBytes(headers, body));
+        } else if (body != null && body.length > 0) {
             write(new ByteArrayInputStream(body), code, body.length);
         } else {
             write(null, code, -1);

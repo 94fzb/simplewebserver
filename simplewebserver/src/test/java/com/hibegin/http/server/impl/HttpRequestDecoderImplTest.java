@@ -1,6 +1,7 @@
 package com.hibegin.http.server.impl;
 
 import com.hibegin.common.util.IOUtil;
+import com.hibegin.http.HttpVersion;
 import com.hibegin.http.server.ApplicationContext;
 import com.hibegin.http.server.config.RequestConfig;
 import com.hibegin.http.server.config.ServerConfig;
@@ -39,6 +40,24 @@ public class HttpRequestDecoderImplTest {
         } else {
             System.setProperty("sws.temp.path", oldTempPath);
         }
+    }
+
+    @Test
+    public void versionFollowsTheRequestLineAndReplacementHeaders() throws Exception {
+        HttpRequestDecoderImpl decoder = decoder();
+        decoder.doDecode(StandardCharsets.US_ASCII.encode("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+        SimpleHttpRequest request = (SimpleHttpRequest) decoder.getRequest();
+        assertEquals(HttpVersion.HTTP_1_1, request.getHttpVersion());
+        request.requestHeaderStr = "GET / HTTP/1.0\r\nX-Note: HTTP/1.1";
+        assertEquals(HttpVersion.HTTP_1_0, request.getHttpVersion());
+        request.requestHeaderStr = "GET / HTTP/1.1";
+        assertEquals(HttpVersion.HTTP_1_1, request.getHttpVersion());
+        request.requestHeaderStr = null;
+        assertEquals(HttpVersion.HTTP_1_0, request.getHttpVersion());
+
+        decoder.doNext();
+        decoder.doDecode(StandardCharsets.US_ASCII.encode("GET / HTTP/1.0\r\nHost: localhost\r\n\r\n"));
+        assertEquals(HttpVersion.HTTP_1_0, decoder.getRequest().getHttpVersion());
     }
 
     @Test

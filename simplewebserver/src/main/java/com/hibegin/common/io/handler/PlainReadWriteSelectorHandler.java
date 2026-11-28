@@ -18,6 +18,8 @@ public class PlainReadWriteSelectorHandler implements ReadWriteSelectorHandler {
     private static final int INIT_REQUEST_BB_SIZE = 8 * 1024;
     private static final int MIN_REQUEST_BB_SIZE = 2 * 1024;
     private static final int MAX_REQUEST_BB_SIZE = 512 * 1024;
+    private static final ThreadLocal<ByteBuffer> SMALL_READ_BUFFER =
+            ThreadLocal.withInitial(() -> ByteBuffer.allocate(MIN_REQUEST_BB_SIZE));
     protected final AdaptiveBufferAllocator requestBbAllocator;
     protected final ReentrantLock writeLock = new ReentrantLock();
     protected final ReentrantLock readLock = new ReentrantLock();
@@ -62,14 +64,14 @@ public class PlainReadWriteSelectorHandler implements ReadWriteSelectorHandler {
     public ByteBuffer handleRead() throws IOException {
         readLock.lock();
         try {
-            initRequestBB();
-            int length = sc.read(requestBB);
+            ByteBuffer input = readBuffer();
+            int length = sc.read(input);
             if (length == 0) {
                 return ByteBuffer.allocate(0);
             }
             if (length != -1) {
                 ByteBuffer byteBuffer = ByteBuffer.allocate(length);
-                byteBuffer.put(requestBB.array(), 0, length);
+                byteBuffer.put(input.array(), 0, length);
                 flushRequestBB(length);
                 //System.out.println("bufferAllocator = " + bufferAllocator.currentSize());
                 return byteBuffer;
@@ -81,6 +83,19 @@ public class PlainReadWriteSelectorHandler implements ReadWriteSelectorHandler {
         } finally {
             readLock.unlock();
         }
+    }
+
+    private ByteBuffer readBuffer() {
+        // The selector uses this scratch space only until handleRead copies the bytes for decoding.
+        // Custom and TLS handlers own their buffers through initRequestBB().
+        if (getClass() == PlainReadWriteSelectorHandler.class && requestBB.capacity() == 0
+                && requestBbAllocator.currentSize() == MIN_REQUEST_BB_SIZE) {
+            ByteBuffer scratch = SMALL_READ_BUFFER.get();
+            scratch.clear();
+            return scratch;
+        }
+        initRequestBB();
+        return requestBB;
     }
 
     protected void initRequestBB() {
@@ -122,8 +137,13 @@ public class PlainReadWriteSelectorHandler implements ReadWriteSelectorHandler {
 
     protected void flushRequestBB(int lastReadLength) {
         readLock.lock();
-        cleanRequestBB();
-        requestBbAllocator.record(lastReadLength);
-        readLock.unlock();
+        try {
+            requestBbAllocator.record(lastReadLength);
+            if (requestBB.capacity() > 0) {
+                cleanRequestBB();
+            }
+        } finally {
+            readLock.unlock();
+        }
     }
 }

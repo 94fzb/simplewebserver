@@ -56,7 +56,7 @@ public class HybridStorage extends BaseLockObject {
     }
 
     public String put(Storable<?> storable) throws Exception {
-        if (getMemoryUsage() + storable.length() > memoryThreshold) {
+        if (memoryThreshold != Long.MAX_VALUE && getMemoryUsage() + storable.length() > memoryThreshold) {
             return putToDisk(storable);
         }
         return doPut(storable);
