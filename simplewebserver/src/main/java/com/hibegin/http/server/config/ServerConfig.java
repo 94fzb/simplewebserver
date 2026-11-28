@@ -45,7 +45,7 @@ public class ServerConfig {
     private String sessionId = "JSESSIONID";
     private String serverInfo;
     private boolean nativeImageAgent;
-    private int selectNowSleepTime = 1;
+    private int selectNowSleepTime = 0;
     private HttpJsonMessageConverter httpJsonMessageConverter;
     private HttpRequestDecodeListener httpRequestDecodeListener;
     private Class<?> basicTemplateClass;
