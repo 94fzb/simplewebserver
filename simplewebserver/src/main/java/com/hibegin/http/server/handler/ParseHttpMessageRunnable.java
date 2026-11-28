@@ -20,6 +20,7 @@ import java.nio.channels.SocketChannel;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -63,26 +64,34 @@ public abstract class ParseHttpMessageRunnable implements Runnable {
             return;
         }
         SocketChannel socket = httpRequestHandlerRunnable.getRequest().getHandler().getChannel();
-        if (Objects.equals(httpRequestHandlerRunnable.getRequest().getMethod(), HttpMethod.CONNECT)) {
-            HttpRequestHandlerRunnable oldHttpRequestHandlerRunnable = checkRequestRunnable.getChannelHttpRequestHandlerThreadMap().get(socket);
-            if (oldHttpRequestHandlerRunnable == null) {
-                checkRequestRunnable.getChannelHttpRequestHandlerThreadMap().put(socket, httpRequestHandlerRunnable);
-                serverConfig.getRequestExecutor().execute(httpRequestHandlerRunnable);
+        Map<SocketChannel, HttpRequestHandlerRunnable> handlers = checkRequestRunnable.getChannelHttpRequestHandlerThreadMap();
+        HttpRequestHandlerRunnable previous = handlers.get(socket);
+        if (previous != null) {
+            if (httpRequestHandlerRunnable.getRequest().getMethod() == HttpMethod.CONNECT) {
+                return;
             }
-            return;
+            previous.close();
         }
-        HttpRequestHandlerRunnable oldHttpRequestHandlerRunnable = checkRequestRunnable.getChannelHttpRequestHandlerThreadMap().get(socket);
-        //清除老的请求
-        if (oldHttpRequestHandlerRunnable != null) {
-            oldHttpRequestHandlerRunnable.close();
+        handlers.put(socket, httpRequestHandlerRunnable);
+        try {
+            serverConfig.getRequestExecutor().execute(httpRequestHandlerRunnable);
+        } catch (RejectedExecutionException e) {
+            try {
+                httpRequestHandlerRunnable.getResponse().addHeader("Connection", "close");
+                HttpExceptionUtils.handleException(serverConfig, httpRequestHandlerRunnable, 503, e);
+            } finally {
+                httpRequestHandlerRunnable.getRequest().getHandler().close();
+                if (handlers.remove(socket, httpRequestHandlerRunnable)) {
+                    httpRequestHandlerRunnable.close();
+                }
+            }
         }
-        checkRequestRunnable.getChannelHttpRequestHandlerThreadMap().put(socket, httpRequestHandlerRunnable);
-        serverConfig.getRequestExecutor().execute(httpRequestHandlerRunnable);
     }
 
     public abstract void addBytesToQueue(SelectionKey key, SocketChannel socket, byte[] bytes, boolean toFirst) throws Exception;
 
-    public abstract void onDone();
+    public void onDone() {
+    }
 
     @Override
     public void run() {

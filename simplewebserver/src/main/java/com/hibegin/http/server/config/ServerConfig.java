@@ -19,6 +19,8 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public class ServerConfig {
 
+    private static final int EXECUTOR_QUEUE_CAPACITY = 512;
+
     private SwsBindings bindings;
     private ComponentFactory componentFactory;
     private final Map<String, Map.Entry<String, StaticResourceLoader>> staticResourceMapper = new ConcurrentHashMap<>();
@@ -252,9 +254,9 @@ public class ServerConfig {
         return this;
     }
 
-    public Executor getRequestExecutor() {
+    public synchronized Executor getRequestExecutor() {
         if (requestExecutor == null) {
-            requestExecutor = new ThreadPoolExecutor(10, 20, 1, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(100), new ThreadFactory() {
+            requestExecutor = new ThreadPoolExecutor(10, 20, 1, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(EXECUTOR_QUEUE_CAPACITY), new ThreadFactory() {
                 final AtomicInteger threadNumber = new AtomicInteger(1);
                 final String namePrefix = "http-nio-" + getPort() + "-exec-";
 
@@ -269,7 +271,7 @@ public class ServerConfig {
         return requestExecutor;
     }
 
-    public ServerConfig setRequestExecutor(Executor requestExecutor) {
+    public synchronized ServerConfig setRequestExecutor(Executor requestExecutor) {
         this.requestExecutor = requestExecutor;
         return this;
     }
@@ -339,9 +341,9 @@ public class ServerConfig {
         return this;
     }
 
-    public Executor getDecodeExecutor() {
+    public synchronized Executor getDecodeExecutor() {
         if (decodeExecutor == null) {
-            decodeExecutor = new ThreadPoolExecutor(Runtime.getRuntime().availableProcessors() + 1, Runtime.getRuntime().availableProcessors() * 2, 60, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(100), new ThreadFactory() {
+            decodeExecutor = new ThreadPoolExecutor(Runtime.getRuntime().availableProcessors() + 1, Runtime.getRuntime().availableProcessors() * 2, 60, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(EXECUTOR_QUEUE_CAPACITY), new ThreadFactory() {
 
                 private final AtomicLong count = new AtomicLong();
 
@@ -356,7 +358,7 @@ public class ServerConfig {
         return decodeExecutor;
     }
 
-    public ServerConfig setDecodeExecutor(Executor decodeExecutor) {
+    public synchronized ServerConfig setDecodeExecutor(Executor decodeExecutor) {
         this.decodeExecutor = decodeExecutor;
         return this;
     }

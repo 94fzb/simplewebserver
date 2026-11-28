@@ -1,6 +1,5 @@
 package com.hibegin.http.server.handler;
 
-import com.hibegin.common.util.LoggerUtil;
 import com.hibegin.http.HttpMethod;
 import com.hibegin.http.server.ApplicationContext;
 import com.hibegin.http.server.ReadWriteSelectorHandlerBuilder;
@@ -11,33 +10,32 @@ import com.hibegin.http.server.config.ResponseConfig;
 import com.hibegin.http.server.config.ServerConfig;
 import com.hibegin.http.server.execption.PlainRequestToSslPortException;
 import com.hibegin.http.server.impl.HttpRequestDecoderImpl;
+import com.hibegin.http.server.impl.SimpleHttpRequest;
 import com.hibegin.http.server.impl.SimpleHttpResponse;
 import com.hibegin.http.server.util.FileCacheKit;
 import com.hibegin.http.server.util.HttpRequestBuilder;
 
+import java.io.IOException;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.SocketChannel;
-import java.util.*;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CopyOnWriteArraySet;
-import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.ReentrantLock;
-import java.util.logging.Logger;
 
 public class HttpRequestMessageHandler {
 
-    private static final Logger LOGGER = LoggerUtil.getLogger(HttpRequestMessageHandler.class);
-
     private final ApplicationContext applicationContext;
-    private final Map<SocketChannel, Queue<String>> socketRequestEventMap = new ConcurrentHashMap<>();
+    // An entry exists while one worker owns this channel. Its deque is guarded by the channel.
+    private final Map<SocketChannel, Deque<String>> pendingEvents = new ConcurrentHashMap<>();
     private final ReadWriteSelectorHandlerBuilder readWriteSelectorHandlerBuilder;
     private final RequestConfig requestConfig;
     private final ResponseConfig responseConfig;
     private final ServerConfig serverConfig;
-    private final Set<SocketChannel> workingChannel = new CopyOnWriteArraySet<>();
-    private final ReentrantLock lock = new ReentrantLock();
     private static final AtomicLong FILE_ID = new AtomicLong();
 
     public HttpRequestMessageHandler(ApplicationContext applicationContext, ReadWriteSelectorHandlerBuilder readWriteSelectorHandlerBuilder,
@@ -49,55 +47,54 @@ public class HttpRequestMessageHandler {
         this.serverConfig = applicationContext.getServerConfig();
     }
 
-    private void run() {
-        lock.lock();
+    private void drain(SocketChannel socket, Deque<String> events) {
         try {
-            List<SocketChannel> needRemoveChannel = new CopyOnWriteArrayList<>();
-            for (final Map.Entry<SocketChannel, Queue<String>> entry : socketRequestEventMap.entrySet()) {
-                final SocketChannel socketChannel = entry.getKey();
-                if (!socketChannel.isOpen()) {
-                    needRemoveChannel.add(socketChannel);
-                    continue;
-                }
-                if (workingChannel.contains(socketChannel)) {
-                    continue;
-                }
-                final Queue<String> blockingQueue = entry.getValue();
-                String eventKey = blockingQueue.poll();
-                if (Objects.isNull(eventKey)) {
-                    continue;
-                }
-                workingChannel.add(socketChannel);
-                Runnable parseHttpMessageRunnable = new ParseHttpMessageRunnable(eventKey, applicationContext, responseConfig, socketChannel) {
-                    @Override
-                    public void addBytesToQueue(SelectionKey key, SocketChannel socket, byte[] bytes, boolean toFirst) throws Exception {
-                        HttpRequestMessageHandler.this.addBytesToQueue(key, socket, bytes, toFirst);
+            while (true) {
+                String eventKey;
+                synchronized (socket) {
+                    if (!socket.isOpen()) {
+                        break;
                     }
-
-                    @Override
-                    public void onDone() {
-                        workingChannel.remove(socketChannel);
-                        HttpRequestMessageHandler.this.run();
+                    eventKey = events.pollFirst();
+                    if (eventKey == null) {
+                        pendingEvents.remove(socket);
+                        return;
                     }
-                };
-                serverConfig.getDecodeExecutor().execute(parseHttpMessageRunnable);
+                }
+                new ParseHttpMessageRunnable(eventKey, applicationContext, responseConfig, socket) {
+                    @Override
+                    public void addBytesToQueue(SelectionKey key, SocketChannel channel, byte[] bytes, boolean toFirst) throws Exception {
+                        HttpRequestMessageHandler.this.addBytesToQueue(key, channel, bytes, toFirst);
+                    }
+                }.run();
             }
+        } catch (RuntimeException | Error e) {
+            closeAndDiscard(socket, events);
+            throw e;
+        }
+        closeAndDiscard(socket, events);
+    }
 
-            for (SocketChannel socket : needRemoveChannel) {
-                Queue<String> entry = socketRequestEventMap.get(socket);
-                if (entry == null) {
-                    continue;
+    private void closeAndDiscard(SocketChannel socket, Deque<String> events) {
+        HttpRequestDeCoder decoder = applicationContext.getHttpDeCoderMap().get(socket);
+        try {
+            if (decoder == null) {
+                socket.close();
+            } else {
+                decoder.getHandler().close();
+                HttpRequest partial = decoder.getRequest();
+                if (partial instanceof SimpleHttpRequest) {
+                    ((SimpleHttpRequest) partial).deleteTempUploadFiles();
                 }
-                while (!entry.isEmpty()) {
-                    serverConfig.getHybridStorage().remove(entry.poll());
-                }
-                socketRequestEventMap.remove(socket);
-                workingChannel.remove(socket);
             }
-        } catch (Exception e) {
-            throw new RuntimeException(e);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to close connection", e);
         } finally {
-            lock.unlock();
+            synchronized (socket) {
+                pendingEvents.remove(socket);
+                events.forEach(serverConfig.getHybridStorage()::remove);
+                events.clear();
+            }
         }
     }
 
@@ -116,17 +113,33 @@ public class HttpRequestMessageHandler {
         if (Objects.isNull(bytes) || bytes.length == 0) {
             return;
         }
-        LinkedBlockingDeque<String> entryBlockingQueue = (LinkedBlockingDeque<String>) socketRequestEventMap.computeIfAbsent(socket, (k) -> new LinkedBlockingDeque<>());
-        long newBufferSize = entryBlockingQueue.stream().mapToLong((e) -> {
-            return serverConfig.getHybridStorage().getLengthByKey(e);
-        }).sum() + bytes.length;
-        boolean toDisk = newBufferSize > requestConfig.getRequestMaxBufferSize();
-        RequestEventStorable requestEventStorable = new RequestEventStorable(key, bytes, generatorFileName(serverConfig.getPort()));
-        String cacheKey = toDisk ? serverConfig.getHybridStorage().putToDisk(requestEventStorable) : serverConfig.getHybridStorage().put(requestEventStorable);
-        if (toFirst) {
-            entryBlockingQueue.addFirst(cacheKey);
-        } else {
-            entryBlockingQueue.add(cacheKey);
+        Deque<String> events;
+        synchronized (socket) {
+            if (!socket.isOpen()) {
+                return;
+            }
+            Deque<String> pending = pendingEvents.get(socket);
+            long buffered = pending == null ? 0 : pending.stream().mapToLong(serverConfig.getHybridStorage()::getLengthByKey).sum();
+            RequestEventStorable event = new RequestEventStorable(key, bytes, generatorFileName(serverConfig.getPort()));
+            String eventKey = buffered + bytes.length > requestConfig.getRequestMaxBufferSize()
+                    ? serverConfig.getHybridStorage().putToDisk(event) : serverConfig.getHybridStorage().put(event);
+            if (pending != null) {
+                if (toFirst) {
+                    pending.addFirst(eventKey);
+                } else {
+                    pending.addLast(eventKey);
+                }
+                return;
+            }
+            events = new ArrayDeque<>();
+            events.add(eventKey);
+            pendingEvents.put(socket, events);
+        }
+        try {
+            serverConfig.getDecodeExecutor().execute(() -> drain(socket, events));
+        } catch (RejectedExecutionException e) {
+            // No request has been decoded yet. Release its stored bytes and let the peer reconnect.
+            closeAndDiscard(socket, events);
         }
     }
 
@@ -148,8 +161,6 @@ public class HttpRequestMessageHandler {
         } catch (PlainRequestToSslPortException e) {
             HttpRequest httpRequest = HttpRequestBuilder.buildRequest(HttpMethod.GET, "/", "127.0.0.1", "", requestConfig, applicationContext);
             HttpExceptionUtils.handleException(serverConfig, new HttpRequestHandlerRunnable(httpRequest, new SimpleHttpResponse(httpRequest, responseConfig)), 400, e);
-        } finally {
-            this.run();
         }
     }
 
