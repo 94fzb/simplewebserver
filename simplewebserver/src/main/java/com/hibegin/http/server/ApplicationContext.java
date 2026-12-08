@@ -86,7 +86,9 @@ public class ApplicationContext {
         }
         checkRequestRunnable = new CheckRequestRunnable(serverConfig, httpDeCoderMap);
         //清空tmp目录
-        FileCacheKit.cleanByFlag(serverConfig.getPort());
+        if (serverConfig.getPort() != null) {
+            FileCacheKit.cleanByFlag(serverConfig.getPort());
+        }
         interceptors = initializedInterceptors;
         init = true;
     }

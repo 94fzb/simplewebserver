@@ -1,5 +1,6 @@
 package com.hibegin.http.server.impl;
 
+import com.hibegin.common.io.handler.ConnectionHandler;
 import com.hibegin.common.util.*;
 import com.hibegin.http.HttpMethod;
 import com.hibegin.http.HttpVersion;
@@ -77,23 +78,27 @@ public class SimpleHttpResponse implements HttpResponse {
     }
 
     protected void send(byte[] bytes, boolean body, boolean close) {
-        if (Objects.isNull(request.getHandler())) {
+        ConnectionHandler connectionHandler = request.getHandler();
+        if (connectionHandler == null) {
+            connectionHandler = request.getConnectionHandler();
+        }
+        if (connectionHandler == null) {
             if (!request.getServerConfig().isNativeImageAgent()) {
                 if (EnvKit.isDebugMode()) {
-                    LOGGER.warning("Request missing channel handler");
+                    LOGGER.warning("Request missing connection handler");
                 }
             }
             return;
         }
         try {
             if (bytes.length > 0) {
-                request.getHandler().handleWrite(ByteBuffer.wrap(bytes));
+                connectionHandler.handleWrite(ByteBuffer.wrap(bytes));
             }
             if (close) {
-                request.getHandler().close();
+                connectionHandler.close();
             }
         } catch (IOException e) {
-            request.getHandler().close();
+            connectionHandler.close();
             //LOGGER.log(Level.WARNING, "send error " + e.getMessage());
         } catch (Exception e) {
             LOGGER.log(Level.SEVERE, "send error", e);

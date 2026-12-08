@@ -1,5 +1,6 @@
 package com.hibegin.http.server.api;
 
+import com.hibegin.common.io.handler.ConnectionHandler;
 import com.hibegin.common.io.handler.ReadWriteSelectorHandler;
 import com.hibegin.common.util.ObjectUtil;
 import com.hibegin.http.HttpMethod;
@@ -87,6 +88,11 @@ public interface HttpRequest {
     RequestConfig getRequestConfig();
 
     ReadWriteSelectorHandler getHandler();
+
+    /** Returns the connection handler, including for requests received without a selector. */
+    default ConnectionHandler getConnectionHandler() {
+        return getHandler();
+    }
 
     long getCreateTime();
 

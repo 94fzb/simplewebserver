@@ -17,7 +17,7 @@ public class HttpExceptionUtils {
             if (Objects.isNull(httpRequestHandlerRunnable)) {
                 return;
             }
-            if (httpRequestHandlerRunnable.getRequest().getHandler().getChannel().isOpen()) {
+            if (httpRequestHandlerRunnable.isOpen()) {
                 HttpErrorHandle errorHandle = serverConfig.getErrorHandle(errorCode);
                 if (Objects.nonNull(errorHandle)) {
                     errorHandle.doHandle(httpRequestHandlerRunnable.getRequest(), httpRequestHandlerRunnable.getResponse(), throwable);

@@ -1,5 +1,6 @@
 package com.hibegin.http.server;
 
+import com.hibegin.common.io.handler.ConnectionHandler;
 import com.hibegin.common.io.handler.PlainReadWriteSelectorHandler;
 import com.hibegin.common.io.handler.ReadWriteSelectorHandler;
 import com.hibegin.common.util.EnvKit;
@@ -8,6 +9,7 @@ import com.hibegin.common.util.ObjectUtil;
 import com.hibegin.http.server.api.ISocketServer;
 import com.hibegin.http.server.config.*;
 import com.hibegin.http.server.handler.CheckRequestRunnable;
+import com.hibegin.http.server.handler.HttpConnection;
 import com.hibegin.http.server.handler.HttpRequestMessageHandler;
 import com.hibegin.http.server.util.NativeImageUtils;
 import com.hibegin.http.server.util.PathUtil;
@@ -166,9 +168,18 @@ public class SimpleWebServer implements ISocketServer, ReadWriteSelectorHandlerB
     /**
      * 初始化处理请求的请求
      */
-    private void startExecHttpRequestThread() {
-        httpRequestMessageHandler = new HttpRequestMessageHandler(applicationContext, this, requestConfig, responseConfig);
-        serverConfig.getRequestCheckerExecutor().scheduleAtFixedRate(applicationContext.getCheckRequestRunnable(), 0, 1, TimeUnit.SECONDS);
+    private synchronized void startExecHttpRequestThread() {
+        if (httpRequestMessageHandler == null) {
+            applicationContext.init();
+            serverConfig.getRequestCheckerExecutor().scheduleAtFixedRate(applicationContext.getCheckRequestRunnable(), 0, 1, TimeUnit.SECONDS);
+            httpRequestMessageHandler = new HttpRequestMessageHandler(applicationContext, this, requestConfig, responseConfig);
+        }
+    }
+
+    /** Opens an HTTP connection on a supplied connection handler. The caller owns its input and closes it when input ends. */
+    public HttpConnection openConnection(ConnectionHandler connectionHandler) {
+        startExecHttpRequestThread();
+        return httpRequestMessageHandler.openConnection(connectionHandler);
     }
 
     @Override
@@ -187,6 +198,10 @@ public class SimpleWebServer implements ISocketServer, ReadWriteSelectorHandlerB
         } catch (IOException e) {
             LOGGER.log(Level.SEVERE, serverConfig.getApplicationName() + " close selector error");
         } finally {
+            CheckRequestRunnable checker = applicationContext.getCheckRequestRunnable();
+            if (checker != null) {
+                checker.closeConnections();
+            }
             if (Objects.nonNull(serverConfig.getRequestCheckerExecutor())) {
                 serverConfig.getRequestCheckerExecutor().shutdownNow();
             }

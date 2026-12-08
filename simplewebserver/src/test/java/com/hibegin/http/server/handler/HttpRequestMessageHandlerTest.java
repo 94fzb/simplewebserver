@@ -86,7 +86,10 @@ public class HttpRequestMessageHandlerTest {
     @Test
     public void oneWorkerDecodesQueuedFragmentsInOrderAndCanBeScheduledAgain() throws Exception {
         List<String> uris = new ArrayList<>();
-        config.setRequestExecutor(task -> uris.add(((HttpRequestHandlerRunnable) task).getRequest().getUri()));
+        config.setRequestExecutor(task -> {
+            uris.add(((HttpRequestHandlerRunnable) task).getRequest().getUri());
+            task.run();
+        });
         read("POST /one HTTP/1.1\r\n");
         read("Host: localhost\r\nContent-Length: 4\r\n\r\nabcdGET /two HTTP/1.1\r\nHost: localhost\r\n\r\n");
         read("GET /three HTTP/1.1\r\nHost: localhost\r\n\r\n");

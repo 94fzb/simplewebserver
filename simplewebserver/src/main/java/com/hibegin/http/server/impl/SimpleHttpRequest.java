@@ -1,5 +1,6 @@
 package com.hibegin.http.server.impl;
 
+import com.hibegin.common.io.handler.ConnectionHandler;
 import com.hibegin.common.BaseLockObject;
 import com.hibegin.common.io.handler.ReadWriteSelectorHandler;
 import com.hibegin.common.util.EnvKit;
@@ -36,7 +37,7 @@ public class SimpleHttpRequest extends BaseLockObject implements HttpRequest {
     private static final Logger LOGGER = LoggerUtil.getLogger(SimpleHttpRequest.class);
     private final RequestConfig requestConfig;
     private final ApplicationContext applicationContext;
-    private final ReadWriteSelectorHandler handler;
+    private final ConnectionHandler connectionHandler;
     protected long createTime;
     protected Map<String, String> header = new LinkedHashMap<>();
     protected Map<String, String[]> paramMap;
@@ -57,9 +58,13 @@ public class SimpleHttpRequest extends BaseLockObject implements HttpRequest {
 
 
     protected SimpleHttpRequest(ReadWriteSelectorHandler handler, ApplicationContext applicationContext, RequestConfig requestConfig) {
+        this((ConnectionHandler) handler, applicationContext, requestConfig);
+    }
+
+    protected SimpleHttpRequest(ConnectionHandler connectionHandler, ApplicationContext applicationContext, RequestConfig requestConfig) {
         this.requestConfig = requestConfig;
         this.createTime = System.currentTimeMillis();
-        this.handler = handler;
+        this.connectionHandler = connectionHandler;
         this.applicationContext = applicationContext;
         this.contextPath = applicationContext.getServerConfig().getContextPath();
     }
@@ -86,10 +91,8 @@ public class SimpleHttpRequest extends BaseLockObject implements HttpRequest {
 
     @Override
     public String getRemoteHost() {
-        if (Objects.isNull(handler) || Objects.isNull(handler.getChannel()) || Objects.isNull(handler.getChannel().socket())) {
-            return null;
-        }
-        return ((InetSocketAddress) handler.getChannel().socket().getRemoteSocketAddress()).getHostString();
+        InetSocketAddress address = connectionHandler == null ? null : connectionHandler.getRemoteAddress();
+        return address == null ? null : address.getHostString();
     }
 
     @Override
@@ -260,10 +263,7 @@ public class SimpleHttpRequest extends BaseLockObject implements HttpRequest {
         if (requestConfig.isSsl()) {
             return "https";
         }
-        if (Objects.isNull(handler)) {
-            return "http";
-        }
-        return handler.isPlain() ? "http" : "https";
+        return connectionHandler == null || connectionHandler.isPlain() ? "http" : "https";
     }
 
     @Override
@@ -271,7 +271,7 @@ public class SimpleHttpRequest extends BaseLockObject implements HttpRequest {
         return header;
     }
 
-    /** Stores transport body bytes in the same file used by all request readers. */
+    /** Stores received body bytes in the same file used by all request readers. */
     protected File appendRequestBody(byte[] handleBytes) throws IOException {
         if (handleBytes == null || handleBytes.length == 0) {
             return tmpRequestBodyFile;
@@ -292,7 +292,7 @@ public class SimpleHttpRequest extends BaseLockObject implements HttpRequest {
             return null;
         }
         try {
-            if (Objects.equals(getHeader("Transfer-encoding"), "chunked") && requestConfig.isEnableRequestChunkedStream()) {
+            if ("chunked".equalsIgnoreCase(getHeader("Transfer-Encoding")) && requestConfig.isEnableRequestChunkedStream()) {
                 try (FileInputStream fileInputStream = new FileInputStream(tempFile)) {
                     try {
                         return ChunkedStreamUtils.convertChunkedStream(fileInputStream);
@@ -313,7 +313,7 @@ public class SimpleHttpRequest extends BaseLockObject implements HttpRequest {
         }
     }
 
-    /** Parses form data once the complete transport body has been stored. */
+    /** Parses form data once the complete request body has been stored. */
     protected void decodeRequestBody() throws IOException {
         if (method == HttpMethod.CONNECT) {
             return;
@@ -380,7 +380,12 @@ public class SimpleHttpRequest extends BaseLockObject implements HttpRequest {
 
     @Override
     public ReadWriteSelectorHandler getHandler() {
-        return handler;
+        return connectionHandler instanceof ReadWriteSelectorHandler ? (ReadWriteSelectorHandler) connectionHandler : null;
+    }
+
+    @Override
+    public ConnectionHandler getConnectionHandler() {
+        return connectionHandler;
     }
 
     @Override

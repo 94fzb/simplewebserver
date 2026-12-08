@@ -44,7 +44,7 @@ public abstract class ParseHttpMessageRunnable implements Runnable {
         this.socketChannel = socketChannel;
     }
 
-    private void renderUpgradeHttp2Response(HttpResponse httpResponse) throws IOException {
+    static void renderUpgradeHttp2Response(HttpResponse httpResponse) throws IOException {
         Map<String, String> upgradeHeaderMap = new LinkedHashMap<>();
         upgradeHeaderMap.put("Connection", "upgrade");
         upgradeHeaderMap.put("Upgrade", "h2c");
@@ -93,6 +93,22 @@ public abstract class ParseHttpMessageRunnable implements Runnable {
     public void onDone() {
     }
 
+    @FunctionalInterface
+    interface RemainingBytes {
+        void enqueue(byte[] bytes) throws Exception;
+    }
+
+    static boolean decode(HttpRequestDeCoder decoder, byte[] bytes, RemainingBytes remainingBytes) throws Exception {
+        Map.Entry<Boolean, ByteBuffer> result = decoder.doDecode(ByteBuffer.wrap(bytes));
+        ByteBuffer remaining = result.getValue();
+        if (remaining.hasRemaining()) {
+            byte[] next = new byte[remaining.remaining()];
+            remaining.get(next);
+            remainingBytes.enqueue(next);
+        }
+        return result.getKey();
+    }
+
     @Override
     public void run() {
         RequestEvent requestEvent;
@@ -109,11 +125,7 @@ public abstract class ParseHttpMessageRunnable implements Runnable {
             if (Objects.isNull(requestDeCoder)) {
                 return;
             }
-            Map.Entry<Boolean, ByteBuffer> booleanEntry = requestDeCoder.doDecode(ByteBuffer.wrap(requestEvent.getRequestBody()));
-            if (booleanEntry.getValue().limit() > 0) {
-                addBytesToQueue(key, socketChannel, booleanEntry.getValue().array(), true);
-            }
-            if (Objects.equals(booleanEntry.getKey(), false)) {
+            if (!decode(requestDeCoder, requestEvent.getRequestBody(), bytes -> addBytesToQueue(key, socketChannel, bytes, true))) {
                 return;
             }
             if (serverConfig.isSupportHttp2()) {

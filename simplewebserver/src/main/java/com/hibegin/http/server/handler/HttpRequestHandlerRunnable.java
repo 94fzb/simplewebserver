@@ -1,5 +1,6 @@
 package com.hibegin.http.server.handler;
 
+import com.hibegin.common.io.handler.ConnectionHandler;
 import com.hibegin.common.util.LoggerUtil;
 import com.hibegin.http.HttpMethod;
 import com.hibegin.http.server.api.*;
@@ -10,6 +11,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -20,6 +22,7 @@ public class HttpRequestHandlerRunnable implements Runnable {
     private final HttpRequest request;
 
     private final HttpResponse response;
+    private final AtomicBoolean closed = new AtomicBoolean();
 
     public HttpRequestHandlerRunnable(HttpRequest request, HttpResponse response) {
         this.request = request;
@@ -27,10 +30,11 @@ public class HttpRequestHandlerRunnable implements Runnable {
     }
 
     protected boolean isOpen() {
-        if (Objects.isNull(request.getHandler())) {
-            return false;
+        ConnectionHandler connectionHandler = request.getHandler();
+        if (connectionHandler == null) {
+            connectionHandler = request.getConnectionHandler();
         }
-        return request.getHandler().getChannel().isOpen();
+        return connectionHandler != null && connectionHandler.isOpen();
     }
 
     @Override
@@ -107,6 +111,9 @@ public class HttpRequestHandlerRunnable implements Runnable {
     }
 
     public void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
         if (request instanceof SimpleHttpRequest) {
             ((SimpleHttpRequest) request).deleteTempUploadFiles();
         }

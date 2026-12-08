@@ -157,14 +157,14 @@ public class ServerConfig {
         return this;
     }
 
-    public HybridStorage getHybridStorage() {
+    public synchronized HybridStorage getHybridStorage() {
         if (Objects.isNull(hybridStorage)) {
             this.hybridStorage = new HybridStorage(Long.MAX_VALUE, PathUtil.getTempPath());
         }
         return hybridStorage;
     }
 
-    public ServerConfig setHybridStorage(HybridStorage hybridStorage) {
+    public synchronized ServerConfig setHybridStorage(HybridStorage hybridStorage) {
         this.hybridStorage = hybridStorage;
         return this;
     }

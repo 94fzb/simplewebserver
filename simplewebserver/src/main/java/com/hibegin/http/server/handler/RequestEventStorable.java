@@ -10,6 +10,10 @@ class RequestEventStorable extends AbstractStorable<RequestEvent> {
 
     private final SelectionKey selectionKey;
 
+    RequestEventStorable(byte[] requestBytes, String fileName) {
+        this(null, requestBytes, fileName);
+    }
+
     public RequestEventStorable(SelectionKey key, byte[] requestBytes, String fileName) {
         super(new RequestEvent(key, requestBytes), fileName);
         this.selectionKey = key;
@@ -22,7 +26,7 @@ class RequestEventStorable extends AbstractStorable<RequestEvent> {
 
     @Override
     protected File serializeToFile(RequestEvent data, String filePath) {
-        File file = new File(filePath + "/" + tempFileName);
+        File file = new File(filePath, tempFileName);
         IOUtil.writeBytesToFile(data.getRequestBody(), file);
         return file;
     }

@@ -1,83 +1,66 @@
 package com.hibegin.http.server.handler;
 
-import com.hibegin.common.io.handler.ReadWriteSelectorHandler;
 import com.hibegin.http.server.api.HttpRequestDeCoder;
 import com.hibegin.http.server.config.ServerConfig;
 
-import java.net.Socket;
 import java.nio.channels.SocketChannel;
+import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArraySet;
 
 public class CheckRequestRunnable implements Runnable {
 
-    private final Map<SocketChannel, HttpRequestHandlerRunnable> channelHttpRequestHandlerThreadMap;
-    private final ServerConfig serverConfig;
+    private final Set<HttpConnection> connections = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final Map<HttpConnection, SocketChannel> channels = new ConcurrentHashMap<>();
+    private final Map<SocketChannel, HttpRequestHandlerRunnable> channelHttpRequestHandlerThreadMap = new ConcurrentHashMap<>();
     private final Map<SocketChannel, HttpRequestDeCoder> httpDeCoderMap;
-
+    private final ServerConfig serverConfig;
+    private volatile boolean stopped;
 
     public CheckRequestRunnable(ServerConfig serverConfig, Map<SocketChannel, HttpRequestDeCoder> httpDeCoderMap) {
-        this.channelHttpRequestHandlerThreadMap = new ConcurrentHashMap<>();
         this.serverConfig = serverConfig;
         this.httpDeCoderMap = httpDeCoderMap;
     }
 
-    private int getRequestTimeout() {
-        return serverConfig.getTimeout();
+    void track(HttpConnection connection, SocketChannel channel) {
+        if (channel != null) {
+            channels.put(connection, channel);
+            httpDeCoderMap.put(channel, connection.getDecoder());
+        }
+        connections.add(connection);
+        if (stopped) {
+            connection.close();
+        }
+    }
+
+    void trackRequest(HttpConnection connection, HttpRequestHandlerRunnable request) {
+        SocketChannel channel = channels.get(connection);
+        if (channel != null) {
+            channelHttpRequestHandlerThreadMap.put(channel, request);
+        }
+    }
+
+    void remove(HttpConnection connection) {
+        connections.remove(connection);
+        SocketChannel channel = channels.remove(connection);
+        if (channel != null) {
+            httpDeCoderMap.remove(channel);
+            channelHttpRequestHandlerThreadMap.remove(channel);
+        }
     }
 
     @Override
     public void run() {
-        clearRequestListener(getClosedRequestSocketSet());
-        clearRequestDecode(getClosedDecodedSocketSet());
+        connections.forEach(connection -> connection.checkTimeout(serverConfig.getTimeout()));
     }
 
-    private void clearRequestListener(Set<HttpRequestHandlerRunnable> removeHttpRequestList) {
-        for (HttpRequestHandlerRunnable handlerRunnable : removeHttpRequestList) {
-            ReadWriteSelectorHandler handler = handlerRunnable.getRequest().getHandler();
-            handler.close();
-            handlerRunnable.close();
-            SocketChannel socketChannel = handler.getChannel();
-            channelHttpRequestHandlerThreadMap.remove(socketChannel);
-        }
+    public void closeConnections() {
+        stopped = true;
+        connections.forEach(HttpConnection::close);
     }
 
-    private Set<HttpRequestHandlerRunnable> getClosedRequestSocketSet() {
-        Set<HttpRequestHandlerRunnable> socketChannels = new CopyOnWriteArraySet<>();
-        for (Map.Entry<SocketChannel, HttpRequestHandlerRunnable> entry : channelHttpRequestHandlerThreadMap.entrySet()) {
-            SocketChannel socketChannel = entry.getKey();
-            if (!socketChannel.isOpen()) {
-                socketChannels.add(entry.getValue());
-                continue;
-            }
-            if (getRequestTimeout() > 0) {
-                if (System.currentTimeMillis() - entry.getValue().getRequest().getCreateTime() > getRequestTimeout() * 1000L) {
-                    entry.getValue().getResponse().renderCode(504);
-                    socketChannels.add(entry.getValue());
-                }
-            }
-        }
-        return socketChannels;
-    }
-
-    private Set<SocketChannel> getClosedDecodedSocketSet() {
-        Set<SocketChannel> removeHttpRequestList = new CopyOnWriteArraySet<>();
-        for (Map.Entry<SocketChannel, HttpRequestDeCoder> entry : httpDeCoderMap.entrySet()) {
-            if (!entry.getKey().isOpen()) {
-                removeHttpRequestList.add(entry.getKey());
-            }
-        }
-        return removeHttpRequestList;
-    }
-
-    private void clearRequestDecode(Set<SocketChannel> removeHttpRequestList) {
-        for (SocketChannel socket : removeHttpRequestList) {
-            httpDeCoderMap.remove(socket);
-        }
-    }
-
+    /** The current requests on NIO connections. */
     public Map<SocketChannel, HttpRequestHandlerRunnable> getChannelHttpRequestHandlerThreadMap() {
         return channelHttpRequestHandlerThreadMap;
     }
