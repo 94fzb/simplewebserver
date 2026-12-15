@@ -122,7 +122,12 @@ public class HttpRequestHandlerRunnable implements Runnable {
             ((SimpleHttpRequest) request).deleteTempUploadFiles();
         }
         for (HttpRequestListener requestListener : request.getApplicationContext().getServerConfig().getHttpRequestListenerList()) {
-            requestListener.onDestroy(getRequest(), getResponse());
+            try {
+                requestListener.onDestroy(getRequest(), getResponse());
+            } catch (RuntimeException e) {
+                // One listener must not skip later cleanup or cancel the periodic checker.
+                LOGGER.log(Level.WARNING, "Request destroy listener failed", e);
+            }
         }
     }
 }

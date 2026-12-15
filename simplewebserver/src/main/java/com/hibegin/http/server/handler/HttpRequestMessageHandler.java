@@ -17,6 +17,7 @@ import java.nio.channels.SelectionKey;
 import java.nio.channels.SocketChannel;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 
 public class HttpRequestMessageHandler {
 
@@ -56,7 +57,27 @@ public class HttpRequestMessageHandler {
 
     public void addBytesToQueue(SelectionKey key, SocketChannel socket, byte[] bytes, boolean toFirst) throws Exception {
         if (bytes != null && bytes.length > 0 && socket.isOpen()) {
-            getConnection(socket).receiveOwned(bytes, toFirst);
+            receive(getConnection(socket), bytes, toFirst);
+        }
+    }
+
+    private void receive(HttpConnection connection, byte[] bytes, boolean toFirst) throws IOException {
+        try {
+            connection.receiveOwned(bytes, toFirst);
+        } catch (RejectedExecutionException e) {
+            stopInput(connection);
+        } catch (IOException e) {
+            stopInput(connection);
+            throw e;
+        }
+    }
+
+    // Never run request destruction on the selector. Closing the transport stops
+    // further input and lets the checker or a worker reap the connection.
+    private void stopInput(HttpConnection connection) {
+        ConnectionHandler handler = connection.getConnectionHandler();
+        if (handler.isOpen()) {
+            handler.close();
         }
     }
 
@@ -65,17 +86,19 @@ public class HttpRequestMessageHandler {
             return;
         }
         HttpConnection connection = getConnection(channel);
+        byte[] bytes;
         try {
             ReadWriteSelectorHandler handler = (ReadWriteSelectorHandler) connection.getConnectionHandler();
-            byte[] bytes = handler.handleRead().array();
-            connection.receiveOwned(bytes, false);
+            bytes = handler.handleRead().array();
         } catch (PlainRequestToSslPortException e) {
             HttpRequest request = HttpRequestBuilder.buildRequest(HttpMethod.GET, "/", "127.0.0.1", "", requestConfig, applicationContext);
             HttpExceptionUtils.handleException(applicationContext.getServerConfig(),
                     new HttpRequestHandlerRunnable(request, new SimpleHttpResponse(request, responseConfig)), 400, e);
+            return;
         } catch (IOException e) {
-            connection.close();
+            stopInput(connection);
             throw e;
         }
+        receive(connection, bytes, false);
     }
 }

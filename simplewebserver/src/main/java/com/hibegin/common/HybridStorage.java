@@ -136,27 +136,33 @@ public class HybridStorage extends BaseLockObject {
         return value.length();
     }
 
-    public void remove(String key) {
-        if (Objects.isNull(key)) {
-            return;
-        }
+    private Storable<?> take(String key) {
         lock.lock();
         try {
-            Storable<?> value = storage.remove(key);
-            if (Objects.nonNull(value)) {
-                value.clear();
-            }
+            return storage.remove(key);
         } finally {
             lock.unlock();
         }
+    }
 
+    public void remove(String key) {
+        Storable<?> value = key == null ? null : take(key);
+        if (value != null) {
+            value.clear();
+        }
     }
 
     public <T> T getAndRemove(String key) throws Exception {
+        // Once detached, only this caller owns the entry. File reads and deletion
+        // must not block other connections publishing to the shared store.
+        Storable<?> value = take(key);
+        if (value == null) {
+            return null;
+        }
         try {
-            return get(key);
+            return (T) value.getData();
         } finally {
-            remove(key);
+            value.clear();
         }
     }
 

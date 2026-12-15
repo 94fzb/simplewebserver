@@ -1,6 +1,7 @@
 package com.hibegin.http.server.handler;
 
 import com.hibegin.common.HybridStorage;
+import com.hibegin.common.Storable;
 import com.hibegin.common.io.handler.PlainReadWriteSelectorHandler;
 import com.hibegin.http.server.ApplicationContext;
 import com.hibegin.http.server.api.HttpRequest;
@@ -16,6 +17,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -97,6 +99,13 @@ public class HttpRequestMessageHandlerTest {
     @Test
     public void oneWorkerDecodesQueuedFragmentsInOrderAndCanBeScheduledAgain() throws Exception {
         List<String> uris = new ArrayList<>();
+        List<String> destroyed = new ArrayList<>();
+        config.addRequestListener(new HttpRequestListener() {
+            @Override
+            public void onDestroy(HttpRequest request, HttpResponse response) {
+                destroyed.add(request.getUri());
+            }
+        });
         config.setRequestExecutor(task -> {
             uris.add(((HttpRequestHandlerRunnable) task).getRequest().getUri());
             task.run();
@@ -111,13 +120,18 @@ public class HttpRequestMessageHandlerTest {
         assertEquals(1, workers.size());
         workers.remove().run();
         assertEquals(Arrays.asList("/one", "/two", "/three", "/four"), uris);
+        assertEquals(Arrays.asList("/one", "/two", "/three"), destroyed);
+        socket.close();
+        context.getCheckRequestRunnable().run();
+        context.getCheckRequestRunnable().closeConnections();
+        assertEquals(uris, destroyed);
         assertEquals(0, temp.getRoot().list().length);
     }
 
-    private static void blockDecode(CountDownLatch entered, CountDownLatch resume) {
+    private static void blockUntilReleased(CountDownLatch entered, CountDownLatch resume) {
         entered.countDown();
         try {
-            assertTrue("Decode was never released", resume.await(10, TimeUnit.SECONDS));
+            assertTrue("Operation was never released", resume.await(10, TimeUnit.SECONDS));
         } catch (InterruptedException e) {
             throw new AssertionError(e);
         }
@@ -132,7 +146,7 @@ public class HttpRequestMessageHandlerTest {
         config.setRequestExecutor(Runnable::run);
         config.setHttpRequestDecodeListener((request, bytes) -> {
             chunks.add(new String(bytes, StandardCharsets.US_ASCII));
-            blockDecode(entered, resume);
+            blockUntilReleased(entered, resume);
         });
         try {
             read(CONNECT_HEADERS);
@@ -181,7 +195,7 @@ public class HttpRequestMessageHandlerTest {
                 destroyed.incrementAndGet();
             }
         });
-        config.setHttpRequestDecodeListener((request, bytes) -> blockDecode(entered, resume));
+        config.setHttpRequestDecodeListener((request, bytes) -> blockUntilReleased(entered, resume));
         try {
             if (!coalesced) {
                 handler.addBytesToQueue(null, socket, CONNECT_HEADERS.getBytes(StandardCharsets.US_ASCII), false);
@@ -234,7 +248,103 @@ public class HttpRequestMessageHandlerTest {
         read("cd");
         assertEquals(-1, client.socket().getInputStream().read());
         assertFalse(socket.isOpen());
+        // This fixture drives the server's periodic checker manually.
+        context.getCheckRequestRunnable().run();
+        assertTrue(context.getHttpDeCoderMap().isEmpty());
         assertTrue(config.getHybridStorage().getStorageSizeInfoMap().isEmpty());
+        assertEquals(0, temp.getRoot().list().length);
+    }
+
+    @Test
+    public void slowerFirstPublicationPreservesOrder() throws Exception {
+        publishWhileBlocked(false);
+    }
+
+    @Test
+    public void closeReclaimsBothPublishedAndInFlightStorage() throws Exception {
+        publishWhileBlocked(true);
+    }
+
+    private void publishWhileBlocked(boolean close) throws Exception {
+        CountDownLatch storing = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        AtomicInteger writes = new AtomicInteger();
+        config.setHybridStorage(new HybridStorage(0, temp.getRoot().getPath()) {
+            @Override
+            public String put(Storable<?> item) throws Exception {
+                if (writes.incrementAndGet() == 1) {
+                    blockUntilReleased(storing, resume);
+                }
+                return super.put(item);
+            }
+        });
+        List<String> uris = new ArrayList<>();
+        config.setRequestExecutor(task -> {
+            uris.add(((HttpRequestHandlerRunnable) task).getRequest().getUri());
+            task.run();
+        });
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<Boolean> first = pool.submit(() -> {
+                try {
+                    read("GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                    return true;
+                } catch (IOException e) {
+                    if (socket.isOpen()) {
+                        throw e;
+                    }
+                    return false;
+                }
+            });
+            assertTrue(storing.await(3, TimeUnit.SECONDS));
+            pool.submit(() -> {
+                read("GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                return null;
+            }).get(2, TimeUnit.SECONDS);
+            assertTrue(workers.isEmpty());
+            if (close) {
+                pool.submit(context.getCheckRequestRunnable()::closeConnections).get(2, TimeUnit.SECONDS);
+                assertFalse(socket.isOpen());
+            }
+            resume.countDown();
+            assertEquals(!close, first.get(3, TimeUnit.SECONDS));
+            if (!close) {
+                assertEquals(1, workers.size());
+                workers.remove().run();
+                assertEquals(Arrays.asList("/first", "/second"), uris);
+            }
+            assertTrue(workers.isEmpty());
+            assertTrue(config.getHybridStorage().getStorageSizeInfoMap().isEmpty());
+            assertEquals(0, temp.getRoot().list().length);
+        } finally {
+            resume.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(3, TimeUnit.SECONDS));
+            context.getCheckRequestRunnable().closeConnections();
+        }
+    }
+
+    @Test
+    public void rejectedTunnelInputLeavesDestructionToCheckerExactlyOnce() throws Exception {
+        AtomicInteger destroyed = new AtomicInteger();
+        config.setRequestExecutor(Runnable::run);
+        config.addRequestListener(new HttpRequestListener() {
+            @Override
+            public void onDestroy(HttpRequest request, HttpResponse response) {
+                destroyed.incrementAndGet();
+            }
+        });
+        read(CONNECT_HEADERS);
+        workers.remove().run();
+        config.setDecodeExecutor(task -> { throw new RejectedExecutionException(); });
+        read("data");
+        assertFalse(socket.isOpen());
+        assertEquals(0, destroyed.get());
+        context.getCheckRequestRunnable().run();
+        context.getCheckRequestRunnable().closeConnections();
+        assertEquals(1, destroyed.get());
+        assertTrue(context.getHttpDeCoderMap().isEmpty());
+        assertTrue(context.getCheckRequestRunnable().getChannelHttpRequestHandlerThreadMap().isEmpty());
         assertEquals(0, temp.getRoot().list().length);
     }
 
