@@ -3,6 +3,9 @@ package com.hibegin.http.server.handler;
 import com.hibegin.common.HybridStorage;
 import com.hibegin.common.io.handler.PlainReadWriteSelectorHandler;
 import com.hibegin.http.server.ApplicationContext;
+import com.hibegin.http.server.api.HttpRequest;
+import com.hibegin.http.server.api.HttpRequestListener;
+import com.hibegin.http.server.api.HttpResponse;
 import com.hibegin.http.server.config.RequestConfig;
 import com.hibegin.http.server.config.ResponseConfig;
 import com.hibegin.http.server.config.ServerConfig;
@@ -26,11 +29,19 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Queue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.*;
 
 public class HttpRequestMessageHandlerTest {
+    private static final String CONNECT_HEADERS = "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n";
+
     @Rule
     public TemporaryFolder temp = new TemporaryFolder();
     private final ServerConfig config = new ServerConfig();
@@ -100,6 +111,117 @@ public class HttpRequestMessageHandlerTest {
         assertEquals(1, workers.size());
         workers.remove().run();
         assertEquals(Arrays.asList("/one", "/two", "/three", "/four"), uris);
+        assertEquals(0, temp.getRoot().list().length);
+    }
+
+    private static void blockDecode(CountDownLatch entered, CountDownLatch resume) {
+        entered.countDown();
+        try {
+            assertTrue("Decode was never released", resume.await(10, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
+    public void blockedTunnelDoesNotStopSelectorReadsOrReorderData() throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        List<String> chunks = new ArrayList<>();
+        config.setRequestExecutor(Runnable::run);
+        config.setHttpRequestDecodeListener((request, bytes) -> {
+            chunks.add(new String(bytes, StandardCharsets.US_ASCII));
+            blockDecode(entered, resume);
+        });
+        try {
+            read(CONNECT_HEADERS);
+            workers.remove().run();
+            read("first");
+            Future<?> worker = pool.submit(workers.remove());
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            // The selector must be able to return from doRead and serve other sockets.
+            pool.submit(() -> {
+                read("second");
+                return null;
+            }).get(2, TimeUnit.SECONDS);
+            assertTrue(workers.isEmpty());
+            resume.countDown();
+            worker.get(3, TimeUnit.SECONDS);
+            assertEquals(Arrays.asList("first", "second"), chunks);
+        } finally {
+            resume.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(3, TimeUnit.SECONDS));
+            context.getCheckRequestRunnable().closeConnections();
+        }
+        assertEquals(0, temp.getRoot().list().length);
+    }
+
+    @Test
+    public void closeWhileWritingATunnelReleasesResourcesOnce() throws Exception {
+        closeDuringDecode(false);
+    }
+
+    @Test
+    public void closeDuringInitialConnectBodyCannotDispatchALateRequest() throws Exception {
+        closeDuringDecode(true);
+    }
+
+    private void closeDuringDecode(boolean coalesced) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        AtomicInteger destroyed = new AtomicInteger();
+        AtomicInteger dispatched = new AtomicInteger();
+        config.setRequestExecutor(task -> dispatched.incrementAndGet());
+        config.addRequestListener(new HttpRequestListener() {
+            @Override
+            public void onDestroy(HttpRequest request, HttpResponse response) {
+                destroyed.incrementAndGet();
+            }
+        });
+        config.setHttpRequestDecodeListener((request, bytes) -> blockDecode(entered, resume));
+        try {
+            if (!coalesced) {
+                handler.addBytesToQueue(null, socket, CONNECT_HEADERS.getBytes(StandardCharsets.US_ASCII), false);
+                workers.remove().run();
+            }
+            String first = coalesced ? CONNECT_HEADERS + "first" : "first";
+            handler.addBytesToQueue(null, socket, first.getBytes(StandardCharsets.US_ASCII), false);
+            handler.addBytesToQueue(null, socket, new byte[]{1}, false);
+            Future<?> worker = pool.submit(workers.remove());
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            pool.submit(context.getCheckRequestRunnable()::closeConnections).get(2, TimeUnit.SECONDS);
+            assertFalse(socket.isOpen());
+            assertTrue(config.getHybridStorage().getStorageSizeInfoMap().isEmpty());
+            if (!coalesced) {
+                assertEquals(1, destroyed.get());
+            }
+            resume.countDown();
+            worker.get(3, TimeUnit.SECONDS);
+            assertEquals(coalesced ? 0 : 1, dispatched.get());
+            assertEquals(1, destroyed.get());
+            assertEquals(0, temp.getRoot().list().length);
+        } finally {
+            resume.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(3, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    public void closeFromBodyCallbackDiscardsPipelinedBytes() throws Exception {
+        config.setRequestExecutor(task -> fail("Request dispatched after close"));
+        config.setHttpRequestDecodeListener((request, bytes) -> context.getCheckRequestRunnable().closeConnections());
+        String input = "POST /one HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n"
+                + "bodyGET /two HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        handler.addBytesToQueue(null, socket, input.getBytes(StandardCharsets.US_ASCII), false);
+        workers.remove().run();
+
+        assertFalse(socket.isOpen());
+        assertTrue(workers.isEmpty());
+        assertTrue(config.getHybridStorage().getStorageSizeInfoMap().isEmpty());
         assertEquals(0, temp.getRoot().list().length);
     }
 

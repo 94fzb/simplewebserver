@@ -111,10 +111,14 @@ public class HttpRequestHandlerRunnable implements Runnable {
     }
 
     public void close() {
+        close(false);
+    }
+
+    void close(boolean deferFileCleanup) {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        if (request instanceof SimpleHttpRequest) {
+        if (!deferFileCleanup && request instanceof SimpleHttpRequest) {
             ((SimpleHttpRequest) request).deleteTempUploadFiles();
         }
         for (HttpRequestListener requestListener : request.getApplicationContext().getServerConfig().getHttpRequestListenerList()) {

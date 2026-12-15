@@ -41,6 +41,8 @@ public final class HttpConnection implements AutoCloseable {
 
     private long pendingBytes;
     private boolean draining;
+    // While true the drain worker exclusively owns decoder, including cleanup on close.
+    private boolean decoding;
     private boolean requestRunning;
     private boolean closed;
     private HttpRequestHandlerRunnable activeRequest;
@@ -155,14 +157,55 @@ public final class HttpConnection implements AutoCloseable {
         }
     }
 
+    private synchronized void enqueueRemaining(byte[] bytes) throws Exception {
+        if (!closed) {
+            enqueue(bytes, true);
+        }
+    }
+
+    private void finishDecode(HttpRequestHandlerRunnable previous) {
+        SimpleHttpRequest partial;
+        synchronized (this) {
+            decoding = false;
+            if (!closed) {
+                return;
+            }
+            partial = resetDecoder();
+        }
+        if (previous != null && previous.getRequest() == partial) {
+            // close() already took responsibility for notifying this tunnel's listeners.
+            partial.deleteTempUploadFiles();
+        } else {
+            discardPartial(partial);
+        }
+    }
+
     private void decode(byte[] bytes) throws Exception {
-        HttpRequestHandlerRunnable request;
         HttpRequestHandlerRunnable previous;
         synchronized (this) {
             if (closed || !connectionHandler.isOpen()) {
                 return;
             }
-            if (!ParseHttpMessageRunnable.decode(decoder, bytes, remaining -> enqueue(remaining, true))) {
+            previous = activeRequest;
+            decoding = true;
+        }
+        try {
+            // draining serializes input. The selector must still be able to enqueue
+            // data or close the connection while a body listener waits on I/O.
+            if (!ParseHttpMessageRunnable.decode(decoder, bytes, this::enqueueRemaining)) {
+                return;
+            }
+            if (serverConfig.isSupportHttp2()) {
+                ParseHttpMessageRunnable.renderUpgradeHttp2Response(new SimpleHttpResponse(decoder.getRequest(), responseConfig));
+                return;
+            }
+        } finally {
+            finishDecode(previous);
+        }
+
+        HttpRequestHandlerRunnable request;
+        synchronized (this) {
+            if (closed || !connectionHandler.isOpen()) {
                 return;
             }
             SimpleHttpRequest decoded = (SimpleHttpRequest) decoder.getRequest();
@@ -170,15 +213,10 @@ public final class HttpConnection implements AutoCloseable {
                     && activeRequest.getRequest() == decoded) {
                 return;
             }
-            if (serverConfig.isSupportHttp2()) {
-                ParseHttpMessageRunnable.renderUpgradeHttp2Response(new SimpleHttpResponse(decoded, responseConfig));
-                return;
-            }
             if (decoded.getMethod() != HttpMethod.CONNECT) {
                 decoder.doNext();
                 requestRunning = true;
             }
-            previous = activeRequest;
             request = new HttpRequestHandlerRunnable(decoded, new SimpleHttpResponse(decoded, responseConfig)) {
                 @Override
                 public void run() {
@@ -252,9 +290,29 @@ public final class HttpConnection implements AutoCloseable {
         }
     }
 
+    private SimpleHttpRequest resetDecoder() {
+        SimpleHttpRequest partial = (SimpleHttpRequest) decoder.getRequest();
+        decoder.doNext();
+        return partial;
+    }
+
+    private void discardPartial(SimpleHttpRequest partial) {
+        if (partial == null) {
+            return;
+        }
+        if (partial.getMethod() == HttpMethod.CONNECT && serverConfig.getHttpRequestDecodeListener() != null) {
+            // A coalesced CONNECT header and body can open an upstream socket
+            // in the body callback before the first request is dispatched.
+            new HttpRequestHandlerRunnable(partial, new SimpleHttpResponse(partial, responseConfig)).close();
+        } else {
+            partial.deleteTempUploadFiles();
+        }
+    }
+
     @Override
     public void close() {
         HttpRequestHandlerRunnable request;
+        boolean deferFileCleanup;
         SimpleHttpRequest partial;
         synchronized (this) {
             if (closed) {
@@ -263,8 +321,11 @@ public final class HttpConnection implements AutoCloseable {
             closed = true;
             request = activeRequest;
             activeRequest = null;
-            partial = (SimpleHttpRequest) decoder.getRequest();
-            decoder.doNext();
+            // Let an in-flight decode clean up its own partial request. Still
+            // destroy the active tunnel now to unblock its upstream writer.
+            deferFileCleanup = decoding && request != null
+                    && request.getRequest().getMethod() == HttpMethod.CONNECT;
+            partial = decoding ? null : resetDecoder();
             pending.forEach(storage::remove);
             pending.clear();
             pendingBytes = 0;
@@ -277,10 +338,10 @@ public final class HttpConnection implements AutoCloseable {
             checker.remove(this);
             onClose.run();
             if (partial != null && (request == null || partial != request.getRequest())) {
-                partial.deleteTempUploadFiles();
+                discardPartial(partial);
             }
             if (request != null) {
-                request.close();
+                request.close(deferFileCleanup);
             }
         }
     }
