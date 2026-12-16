@@ -33,6 +33,6 @@ public class ByteStorable extends AbstractStorable<byte[]> {
         if (isInMemory()) {
             return new ByteArrayInputStream(data);
         }
-        return new FileInputStream(tempFileName);
+        return new FileInputStream(file);
     }
 }

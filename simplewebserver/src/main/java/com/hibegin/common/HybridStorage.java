@@ -4,19 +4,31 @@ import com.hibegin.common.util.EnvKit;
 import com.hibegin.common.util.LoggerUtil;
 
 import java.io.File;
+import java.io.FilterInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 
+/**
+ * The map owns one reference to each entry. Detaching a key transfers that
+ * reference to the remover. Readers already using it finish independently.
+ * The inherited lock API remains for compatibility, storage never takes it.
+ */
 public class HybridStorage extends BaseLockObject {
 
     private static final Logger LOGGER = LoggerUtil.getLogger(HybridStorage.class);
-    private final Map<String, Storable<?>> storage = new ConcurrentHashMap<>();
+    private final Map<String, Entry> storage = new ConcurrentHashMap<>();
     private final long memoryThreshold; // 内存大小阈值（字节）
     private final String storageDir; // 文件存储目录
     private final AtomicLong keyGenerator = new AtomicLong(0);
@@ -30,7 +42,7 @@ public class HybridStorage extends BaseLockObject {
     public Map<String, Long> getStorageSizeInfoMap() {
         Map<String, Long> storageSizeInfoMap = new HashMap<>();
         storage.entrySet().forEach((e -> {
-            storageSizeInfoMap.put(e.getKey(), e.getValue().length());
+            storageSizeInfoMap.put(e.getKey(), e.getValue().length);
         }));
         return storageSizeInfoMap.entrySet()
                 .stream()
@@ -47,12 +59,7 @@ public class HybridStorage extends BaseLockObject {
     }
 
     public long getMemoryUsage() {
-        return storage.values().stream().mapToLong(e -> {
-            if (e.isInMemory()) {
-                return e.length();
-            }
-            return 0;
-        }).sum();
+        return storage.values().stream().mapToLong(entry -> entry.inMemory ? entry.length : 0).sum();
     }
 
     public String put(Storable<?> storable) throws Exception {
@@ -63,17 +70,9 @@ public class HybridStorage extends BaseLockObject {
     }
 
     private String doPut(Storable<?> storable) {
-        String key = keyGenerator.incrementAndGet() + "";
-        lock.lock();
-        try {
-            storage.put(key, storable);
-            return key;
-        } catch (Exception e) {
-            remove(key);
-            throw e;
-        } finally {
-            lock.unlock();
-        }
+        String key = Long.toString(keyGenerator.incrementAndGet());
+        storage.put(key, new Entry(storable));
+        return key;
     }
 
     public String putToDisk(Storable<?> storable) throws Exception {
@@ -86,87 +85,147 @@ public class HybridStorage extends BaseLockObject {
         return doPut(storable);
     }
 
+    private Entry acquire(String key) {
+        Entry entry = storage.get(key);
+        if (entry == null || !entry.retain()) return null;
+        // A consuming read may have detached the entry between lookup and retain.
+        if (storage.get(key) == entry) return entry;
+        entry.release();
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
     public <T> T get(String key) throws Exception {
-        lock.lock();
+        Entry entry = acquire(key);
+        if (entry == null) return null;
         try {
-            Storable<?> value = storage.get(key);
-            if (value == null) {
-                return null;
-            }
-            return (T) value.getData();
+            return (T) entry.read();
         } finally {
-            lock.unlock();
+            entry.release();
         }
     }
 
     public String getTempFileName(String key) {
-        lock.lock();
+        Entry entry = acquire(key);
+        if (entry == null) return null;
         try {
-            Storable<?> value = storage.get(key);
-            if (value == null) {
-                return null;
-            }
-            return value.getTempFileName();
+            return entry.value.getTempFileName();
         } finally {
-            lock.unlock();
+            entry.release();
         }
     }
 
+    /** The caller must close the stream to release its reference to the backing file. */
     public InputStream getInputStream(String key) throws Exception {
-        lock.lock();
+        Entry entry = acquire(key);
+        if (entry == null) return null;
+        boolean opened = false;
         try {
-            Storable<?> value = storage.get(key);
-            if (value == null) {
-                return null;
-            }
-            return value.getInputStream();
+            InputStream input = entry.value.getInputStream();
+            if (input == null) return null;
+            InputStream stream = new FilterInputStream(input) {
+                private final AtomicBoolean closed = new AtomicBoolean();
+
+                @Override
+                public void close() throws IOException {
+                    if (!closed.compareAndSet(false, true)) return;
+                    try {
+                        super.close();
+                    } finally {
+                        entry.release();
+                    }
+                }
+            };
+            opened = true;
+            return stream;
         } finally {
-            lock.unlock();
+            if (!opened) entry.release();
         }
     }
 
     public long getLengthByKey(String key) {
-        if (Objects.isNull(key)) {
-            return 0;
-        }
-        Storable<?> value = storage.get(key);
-        if (value == null) {
-            return 0;
-        }
-        return value.length();
-    }
-
-    private Storable<?> take(String key) {
-        lock.lock();
-        try {
-            return storage.remove(key);
-        } finally {
-            lock.unlock();
-        }
+        Entry entry = key == null ? null : storage.get(key);
+        return entry == null ? 0 : entry.length;
     }
 
     public void remove(String key) {
-        Storable<?> value = key == null ? null : take(key);
-        if (value != null) {
-            value.clear();
-        }
+        Entry entry = key == null ? null : storage.remove(key);
+        if (entry != null) entry.release();
     }
 
+    @SuppressWarnings("unchecked")
     public <T> T getAndRemove(String key) throws Exception {
-        // Once detached, only this caller owns the entry. File reads and deletion
-        // must not block other connections publishing to the shared store.
-        Storable<?> value = take(key);
-        if (value == null) {
-            return null;
-        }
+        Entry entry = storage.remove(key);
+        if (entry == null) return null;
         try {
-            return (T) value.getData();
+            // Usually there are no other readers. Avoid allocating a shared load on this path.
+            return (T) (entry.owners.get() == 1 ? entry.value.getData() : entry.read());
         } finally {
-            value.clear();
+            entry.release();
         }
     }
 
     public void clear() {
         storage.keySet().forEach(this::remove);
+    }
+
+    private static final class Entry {
+        final Storable<?> value;
+        final AtomicInteger owners = new AtomicInteger(1);
+        final AtomicReference<FutureTask<Object>> loading = new AtomicReference<>();
+        volatile long length;
+        volatile boolean inMemory;
+
+        Entry(Storable<?> value) {
+            this.value = value;
+            refreshSize();
+        }
+
+        // Admission and monitoring must never call a different entry's storage code.
+        private void refreshSize() {
+            length = value.length();
+            inMemory = value.isInMemory();
+        }
+
+        boolean retain() {
+            int count;
+            do {
+                count = owners.get();
+                if (count == 0) return false;
+            } while (!owners.compareAndSet(count, count + 1));
+            return true;
+        }
+
+        void release() {
+            if (owners.decrementAndGet() == 0) value.clear();
+        }
+
+        // AbstractStorable lazily restores its in-memory data. Only overlapping
+        // reads of this key share the load. A failed load is eligible for retry.
+        Object read() throws Exception {
+            FutureTask<Object> task;
+            while ((task = loading.get()) == null) {
+                task = new FutureTask<>(() -> {
+                    Object result = value.getData();
+                    if (!inMemory) refreshSize();
+                    return result;
+                });
+                if (loading.compareAndSet(null, task)) {
+                    try {
+                        task.run();
+                    } finally {
+                        loading.set(null);
+                    }
+                    break;
+                }
+            }
+            try {
+                return task.get();
+            } catch (ExecutionException failure) {
+                Throwable cause = failure.getCause();
+                if (cause instanceof Error) throw (Error) cause;
+                throw (Exception) cause;
+            }
+        }
     }
 }
