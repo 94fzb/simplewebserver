@@ -8,6 +8,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -21,6 +23,73 @@ public class HybridStorageTest {
 
     @Rule
     public TemporaryFolder temp = new TemporaryFolder();
+
+    @Test
+    public void concurrentPutsShareTheBudgetAndConsumptionReleasesIt() throws Exception {
+        HybridStorage storage = new HybridStorage(3, temp.getRoot().getPath());
+        int writers = 8;
+        CountDownLatch ready = new CountDownLatch(writers);
+        ExecutorService pool = Executors.newFixedThreadPool(writers);
+        List<Future<String>> keys = new ArrayList<>();
+        try {
+            for (int i = 0; i < writers; i++) {
+                Bytes bytes = new Bytes("item-" + i) {
+                    @Override
+                    public long length() {
+                        // Force all writers to be inside put before any can publish a key.
+                        ready.countDown();
+                        try {
+                            assertTrue(ready.await(3, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                        return super.length();
+                    }
+                };
+                keys.add(pool.submit(() -> storage.put(bytes)));
+            }
+            for (Future<String> key : keys) key.get(5, TimeUnit.SECONDS);
+            assertEquals(3, storage.getMemoryUsage());
+            assertEquals(5, temp.getRoot().list().length);
+            for (Future<String> key : keys) {
+                assertArrayEquals(new byte[]{1}, storage.getAndRemove(key.get()));
+            }
+            assertEquals(0, storage.getMemoryUsage());
+            assertEquals(0, temp.getRoot().list().length);
+            storage.put(new Bytes("reuse"));
+            assertEquals(1, storage.getMemoryUsage());
+            storage.clear();
+            assertEquals(0, storage.getMemoryUsage());
+        } finally {
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(3, TimeUnit.SECONDS));
+            storage.clear();
+        }
+    }
+
+    @Test
+    public void restoredDataCountsOnceAtItsInMemorySize() throws Exception {
+        HybridStorage storage = new HybridStorage(2, temp.getRoot().getPath());
+        String key = storage.putToDisk(new Bytes("compressed") {
+            @Override
+            protected byte[] deserialize(byte[] bytes) {
+                return new byte[]{1, 2};
+            }
+        });
+        assertEquals(0, storage.getMemoryUsage());
+        assertArrayEquals(new byte[]{1, 2}, storage.get(key));
+        assertArrayEquals(new byte[]{1, 2}, storage.get(key));
+        assertEquals(2, storage.getMemoryUsage());
+        Bytes overflow = new Bytes("overflow");
+        storage.put(overflow);
+        assertFalse(overflow.isInMemory());
+        storage.remove(key);
+        storage.remove(key);
+        assertEquals(0, storage.getMemoryUsage());
+        storage.clear();
+        assertEquals(0, temp.getRoot().list().length);
+    }
 
     @Test
     public void consumingAFileDoesNotLockOtherEntriesOrClearItTwice() throws Exception {
@@ -104,6 +173,7 @@ public class HybridStorageTest {
             resume.countDown();
             assertArrayEquals(new byte[]{1}, first.get(3, TimeUnit.SECONDS));
             assertEquals(1, clears.get());
+            assertEquals(0, storage.getMemoryUsage());
             assertEquals(0, temp.getRoot().list().length);
         } finally {
             resume.countDown();
@@ -211,6 +281,7 @@ public class HybridStorageTest {
             assertArrayEquals(new byte[]{1}, consumer.get(3, TimeUnit.SECONDS));
             assertEquals(1, restores.get());
             assertEquals(1, clears.get());
+            assertEquals(0, storage.getMemoryUsage());
             assertEquals(0, temp.getRoot().list().length);
         } finally {
             resume.countDown();

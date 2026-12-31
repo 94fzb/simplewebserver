@@ -15,6 +15,7 @@ import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.Queue;
 import java.util.concurrent.Executor;
 
@@ -56,6 +57,24 @@ public class HttpConnectionTest {
     }
 
     @Test
+    public void callerCanReuseInputBeforeTheDecodeWorkerRuns() throws Exception {
+        Queue<Runnable> workers = new ArrayDeque<>();
+        try (HttpConnection connection = open(workers::add, Runnable::run)) {
+            byte[] bytes = "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello"
+                    .getBytes(StandardCharsets.US_ASCII);
+            ByteBuffer input = ByteBuffer.wrap(bytes);
+            connection.receive(input);
+            assertFalse(input.hasRemaining());
+            Arrays.fill(bytes, (byte) 'x');
+            connection.receive(input);
+            assertEquals(1, workers.size());
+            workers.remove().run();
+            assertTrue(connectionHandler.text().endsWith("\r\n\r\nhello"));
+            assertTrue(connectionHandler.isOpen());
+        }
+    }
+
+    @Test
     public void waitsForAChunkedBodyAndItsTrailersBeforeDispatch() throws Exception {
         try (HttpConnection connection = open(Runnable::run)) {
             receive(connection, "POST /form HTTP/1.1\r\nHost: localhost\r\n"
@@ -83,9 +102,89 @@ public class HttpConnectionTest {
         }
     }
 
+    @Test
+    public void bodyFramingAcceptsOptionalWhitespaceAndKeepsTheNextRequest() throws Exception {
+        try (HttpConnection connection = open(Runnable::run)) {
+            receive(connection, "POST /echo HTTP/1.1\r\nHost:localhost\r\nContent-Length:5\r\n\r\nhe");
+            assertEquals("", connectionHandler.text());
+            receive(connection, "lloPOST /form HTTP/1.1\r\nContent-Type:application/x-www-form-urlencoded\r\n"
+                    + "Transfer-Encoding:\tchunked\r\n\r\na\r\nname=value\r\n0\r\n\r\n");
+            assertTrue(connectionHandler.text().contains("\r\n\r\nhelloHTTP/1.1 200 OK"));
+            assertTrue(connectionHandler.text().endsWith("\r\n\r\nvalue"));
+        }
+    }
+
+    @Test
+    public void conflictingLengthsStopDispatch() throws Exception {
+        try (HttpConnection connection = open(task -> fail("Unexpected dispatch"))) {
+            receive(connection, "POST /echo HTTP/1.1\r\nContent-Length: 5\r\ncontent-length: 6\r\n\r\nhello!");
+            assertTrue(connectionHandler.text().startsWith("HTTP/1.1 400 "));
+            assertFalse(connectionHandler.isOpen());
+        }
+    }
+
+    @Test
+    public void idleTimeoutClosesWithoutASecondResponse() throws Exception {
+        try (HttpConnection connection = open(Runnable::run)) {
+            receive(connection, "GET /peer HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            String reply = connectionHandler.text();
+            assertTrue(reply.startsWith("HTTP/1.1 200 "));
+            connection.checkTimeout(Long.MAX_VALUE);
+            assertFalse(connectionHandler.isOpen());
+            assertEquals(reply, connectionHandler.text());
+        }
+    }
+
+    @Test
+    public void queuedRequestGetsOneTimeoutResponseAndCannotRunAfterwards() throws Exception {
+        Queue<Runnable> requests = new ArrayDeque<>();
+        try (HttpConnection connection = open(requests::add)) {
+            receive(connection, "GET /peer HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            connection.checkTimeout(Long.MAX_VALUE);
+            String reply = connectionHandler.text();
+            assertTrue(reply.startsWith("HTTP/1.1 504 "));
+            assertFalse(connectionHandler.isOpen());
+            requests.remove().run();
+            assertEquals(reply, connectionHandler.text());
+        }
+    }
+
+    @Test
+    public void unfinishedBodyIsDiscardedOnTimeout() throws Exception {
+        try (HttpConnection connection = open(task -> fail("Unexpected dispatch"))) {
+            receive(connection, "POST /echo HTTP/1.1\r\nContent-Length: 5\r\n\r\nhe");
+            assertNotNull(connection.getDecoder().getRequest());
+            connection.checkTimeout(Long.MAX_VALUE);
+            assertFalse(connectionHandler.isOpen());
+            assertNull(connection.getDecoder().getRequest());
+            assertEquals("", connectionHandler.text());
+        }
+    }
+
+    @Test
+    public void brokenHandlerDoesNotStopOtherConnectionsFromClosing() {
+        try (HttpConnection ignored = open(Runnable::run)) {
+            MemoryConnectionHandler broken = new MemoryConnectionHandler() {
+                @Override
+                public void close() {
+                    super.close();
+                    throw new IllegalStateException("test close failure");
+                }
+            };
+            server.openConnection(broken);
+            server.getCheckRequestRunnable().closeConnections();
+            assertFalse(broken.isOpen());
+            assertFalse(connectionHandler.isOpen());
+        }
+    }
+
     private HttpConnection open(Executor requestExecutor) {
+        return open(Runnable::run, requestExecutor);
+    }
+
+    private HttpConnection open(Executor decodeExecutor, Executor requestExecutor) {
         ServerConfig config = new ServerConfig()
-                .setDecodeExecutor(Runnable::run)
+                .setDecodeExecutor(decodeExecutor)
                 .setRequestExecutor(requestExecutor)
                 .addInterceptor(MethodInterceptor.class);
         config.getRouter().addMapper("/echo", Echo.class);
@@ -125,7 +224,7 @@ public class HttpConnectionTest {
         }
     }
 
-    private static final class MemoryConnectionHandler implements ConnectionHandler {
+    private static class MemoryConnectionHandler implements ConnectionHandler {
         private final ByteArrayOutputStream output = new ByteArrayOutputStream();
         private boolean open = true;
 

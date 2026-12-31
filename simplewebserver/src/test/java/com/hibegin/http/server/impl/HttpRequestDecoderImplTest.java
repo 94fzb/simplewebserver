@@ -5,6 +5,7 @@ import com.hibegin.http.HttpVersion;
 import com.hibegin.http.server.ApplicationContext;
 import com.hibegin.http.server.config.RequestConfig;
 import com.hibegin.http.server.config.ServerConfig;
+import com.hibegin.http.server.execption.RequestBodyTooLargeException;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -14,10 +15,15 @@ import org.junit.rules.TemporaryFolder;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 public class HttpRequestDecoderImplTest {
@@ -53,6 +59,63 @@ public class HttpRequestDecoderImplTest {
         assertEquals("last: value", decoder.getRequest().getHeader("x-label"));
         assertEquals("", decoder.getRequest().getHeader("X-Empty"));
         assertEquals("localhost", decoder.getRequest().getHeader("Host"));
+    }
+
+    @Test
+    public void splitTerminatorDoesNotCountAgainstTheHeaderLimit() throws Exception {
+        RequestConfig config = new RequestConfig();
+        config.setMaxRequestHeaderSize(32 * 1024);
+        byte[] header = new byte[config.getMaxRequestHeaderSize()];
+        Arrays.fill(header, (byte) 'x');
+        byte[] prefix = "GET /limit HTTP/1.1\r\nX-Padding: ".getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(prefix, 0, header, 0, prefix.length);
+        HttpRequestDecoderImpl decoder = new HttpRequestDecoderImpl(config, new ApplicationContext(serverConfig()), null);
+        assertFalse(decoder.doDecode(ByteBuffer.wrap(header)).getKey());
+        Arrays.fill(header, (byte) 'y');
+        for (byte b : "\r\n\r".getBytes(StandardCharsets.US_ASCII)) {
+            assertFalse(decoder.doDecode(ByteBuffer.wrap(new byte[]{b})).getKey());
+        }
+        assertTrue(decoder.doDecode(StandardCharsets.US_ASCII.encode("\n")).getKey());
+        assertEquals("/limit", decoder.getRequest().getUri());
+        assertEquals(header.length - prefix.length, decoder.getRequest().getHeader("X-Padding").length());
+
+        decoder.doNext();
+        assertFalse(decoder.doDecode(ByteBuffer.wrap(header)).getKey());
+        assertFalse(decoder.doDecode(StandardCharsets.US_ASCII.encode("\r\n")).getKey());
+        assertThrows(RequestBodyTooLargeException.class,
+                () -> decoder.doDecode(StandardCharsets.US_ASCII.encode("X")));
+    }
+
+    @Test
+    public void listenerAndStoredBodyExcludeHeaderAndPipelinedRequest() throws Exception {
+        assertBodyRange("Content-Length: 5", "hello");
+        assertBodyRange("Transfer-Encoding: chunked", "5\r\nhello\r\n0\r\nX-End: yes\r\n\r\n");
+    }
+
+    private void assertBodyRange(String framing, String body) throws Exception {
+        ServerConfig config = serverConfig();
+        byte[] expected = body.getBytes(StandardCharsets.US_ASCII);
+        List<byte[]> received = new ArrayList<>();
+        config.setHttpRequestDecodeListener((request, bytes) -> received.add(bytes));
+        HttpRequestDecoderImpl decoder = decoder(config);
+        String header = "POST /submit HTTP/1.1\r\n" + framing + "\r\n\r\n";
+        String next = "GET /next HTTP/1.1\r\n\r\n";
+        for (int split : new int[]{0, header.length() - 3, header.length() - 2, header.length() - 1}) {
+            if (split > 0) assertFalse(decoder.doDecode(StandardCharsets.US_ASCII.encode(header.substring(0, split))).getKey());
+            byte[] input = (header.substring(split) + body + next).getBytes(StandardCharsets.US_ASCII);
+            Map.Entry<Boolean, ByteBuffer> result = decoder.doDecode(ByteBuffer.wrap(input));
+            Arrays.fill(input, (byte) 'x');
+            assertTrue(result.getKey());
+            assertEquals(1, received.size());
+            assertArrayEquals(expected, received.remove(0));
+            assertArrayEquals(expected, decoder.getRequest().getRequestBodyByteBuffer().array());
+            assertEquals(StandardCharsets.US_ASCII.encode(next), result.getValue());
+            ((SimpleHttpRequest) decoder.getRequest()).deleteTempUploadFiles();
+            decoder.doNext();
+            assertTrue(decoder.doDecode(result.getValue()).getKey());
+            assertEquals("/next", decoder.getRequest().getUri());
+            decoder.doNext();
+        }
     }
 
     @Test

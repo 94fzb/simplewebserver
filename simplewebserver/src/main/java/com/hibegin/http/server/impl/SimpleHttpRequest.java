@@ -273,15 +273,18 @@ public class SimpleHttpRequest extends BaseLockObject implements HttpRequest {
 
     /** Stores received body bytes in the same file used by all request readers. */
     protected File appendRequestBody(byte[] handleBytes) throws IOException {
-        if (handleBytes == null || handleBytes.length == 0) {
+        return appendRequestBody(handleBytes, 0, handleBytes == null ? 0 : handleBytes.length);
+    }
+
+    File appendRequestBody(byte[] bytes, int offset, int length) throws IOException {
+        if (length == 0) {
             return tmpRequestBodyFile;
         }
         if (Objects.isNull(tmpRequestBodyFile)) {
-            tmpRequestBodyFile = FileCacheKit.generatorRequestTempFile(getServerConfig().getPort() + "", handleBytes);
-            return tmpRequestBodyFile;
+            tmpRequestBodyFile = FileCacheKit.createRequestTempFile(String.valueOf(getServerConfig().getPort()));
         }
         try (FileOutputStream fileOutputStream = new FileOutputStream(tmpRequestBodyFile, true)) {
-            fileOutputStream.write(handleBytes);
+            fileOutputStream.write(bytes, offset, length);
         }
         return tmpRequestBodyFile;
     }

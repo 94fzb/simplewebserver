@@ -10,8 +10,12 @@ public class FileCacheKit {
 
     public static final String SERVER_WEB_SERVER_TEMP_FILE_PREFIX = "sws-cache-";
 
+    public static File createRequestTempFile(String flag) throws IOException {
+        return File.createTempFile(SERVER_WEB_SERVER_TEMP_FILE_PREFIX, suffix(flag), new File(PathUtil.getTempPath()));
+    }
+
     public static File generatorRequestTempFile(String flag, byte[] bytes) throws IOException {
-        File file = File.createTempFile(SERVER_WEB_SERVER_TEMP_FILE_PREFIX, suffix(flag), new File(PathUtil.getTempPath()));
+        File file = createRequestTempFile(flag);
         if (Objects.nonNull(bytes) && bytes.length > 0) {
             IOUtil.writeBytesToFile(bytes, file);
         } else {

@@ -5,6 +5,7 @@ import com.hibegin.common.io.handler.ConnectionHandler;
 import com.hibegin.common.util.LoggerUtil;
 import com.hibegin.http.HttpMethod;
 import com.hibegin.http.server.ApplicationContext;
+import com.hibegin.http.server.api.HttpRequest;
 import com.hibegin.http.server.config.RequestConfig;
 import com.hibegin.http.server.config.ResponseConfig;
 import com.hibegin.http.server.config.ServerConfig;
@@ -12,7 +13,6 @@ import com.hibegin.http.server.execption.HttpCodeException;
 import com.hibegin.http.server.impl.HttpRequestDecoderImpl;
 import com.hibegin.http.server.impl.SimpleHttpRequest;
 import com.hibegin.http.server.impl.SimpleHttpResponse;
-import com.hibegin.http.server.util.FileCacheKit;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -20,7 +20,6 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -28,7 +27,6 @@ import java.util.logging.Logger;
 public final class HttpConnection implements AutoCloseable {
 
     private static final Logger LOGGER = LoggerUtil.getLogger(HttpConnection.class);
-    private static final AtomicLong FILE_ID = new AtomicLong();
 
     private final ConnectionHandler connectionHandler;
     private final HttpRequestDecoderImpl decoder;
@@ -80,6 +78,9 @@ public final class HttpConnection implements AutoCloseable {
 
     /** Accepts the remaining bytes in a read-ready buffer. The caller may reuse the buffer on return. */
     public void receive(ByteBuffer bytes) throws IOException {
+        if (!bytes.hasRemaining()) {
+            return;
+        }
         byte[] input = new byte[bytes.remaining()];
         bytes.get(input);
         try {
@@ -124,9 +125,7 @@ public final class HttpConnection implements AutoCloseable {
                 pending.addLast(input);
             }
         }
-        String name = FileCacheKit.SERVER_WEB_SERVER_TEMP_FILE_PREFIX + "req-event-" + System.currentTimeMillis()
-                + "-" + FILE_ID.incrementAndGet() + FileCacheKit.suffix(String.valueOf(serverConfig.getPort()));
-        RequestEventStorable event = new RequestEventStorable(bytes, name);
+        RequestEventStorable event = new RequestEventStorable(serverConfig.getPort(), bytes);
         String key = spill ? storage.putToDisk(event) : storage.put(event);
         boolean accepted;
         boolean submit;
@@ -310,20 +309,26 @@ public final class HttpConnection implements AutoCloseable {
         }
     }
 
-    void checkTimeout(int timeout) {
+    void checkTimeout(long expiresBefore) {
         if (!connectionHandler.isOpen()) {
             close();
-            return;
+        } else if (expiresBefore > 0) {
+            close(expiresBefore);
         }
-        HttpRequestHandlerRunnable request;
-        synchronized (this) {
-            request = activeRequest;
+    }
+
+    // Called under the connection monitor. A completed keep-alive request is
+    // retained for onDestroy, but its deadline must not expire the next request.
+    private boolean expired(long expiresBefore) {
+        HttpRequest request = activeRequest == null ? null : activeRequest.getRequest();
+        boolean tunnel = request != null && request.getMethod() == HttpMethod.CONNECT;
+        if (!requestRunning && !tunnel) {
+            if (state != State.IDLE || !pending.isEmpty()) return false;
+            if (decoder.getRequest() != null) {
+                request = decoder.getRequest();
+            }
         }
-        if (request != null && timeout > 0
-                && System.currentTimeMillis() - request.getRequest().getCreateTime() > timeout * 1000L) {
-            request.getResponse().renderCode(504);
-            close();
-        }
+        return request != null && request.getCreateTime() < expiresBefore;
     }
 
     private SimpleHttpRequest resetDecoder() {
@@ -347,13 +352,32 @@ public final class HttpConnection implements AutoCloseable {
 
     @Override
     public void close() {
+        close(0);
+    }
+
+    private void closeTransport(HttpRequestHandlerRunnable timedOut) {
+        try {
+            if (timedOut != null) {
+                timedOut.getResponse().addHeader("Connection", "close");
+                timedOut.getResponse().renderCode(504);
+            }
+        } finally {
+            if (connectionHandler.isOpen()) {
+                connectionHandler.close();
+            }
+        }
+    }
+
+    private void close(long expiresBefore) {
         HttpRequestHandlerRunnable request;
         boolean deferFileCleanup;
+        boolean sendTimeout;
         SimpleHttpRequest partial;
         synchronized (this) {
-            if (state == State.CLOSED) {
+            if (state == State.CLOSED || (expiresBefore > 0 && !expired(expiresBefore))) {
                 return;
             }
+            sendTimeout = expiresBefore > 0 && requestRunning;
             boolean decoding = state == State.DECODING;
             state = State.CLOSED;
             request = activeRequest;
@@ -365,9 +389,7 @@ public final class HttpConnection implements AutoCloseable {
             partial = decoding ? null : resetDecoder();
         }
         try {
-            if (connectionHandler.isOpen()) {
-                connectionHandler.close();
-            }
+            closeTransport(sendTimeout ? request : null);
         } finally {
             checker.remove(this);
             onClose.run();

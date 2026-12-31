@@ -8,6 +8,7 @@ import com.hibegin.http.io.ChunkedStreamUtils;
 import com.hibegin.http.server.ApplicationContext;
 import com.hibegin.http.server.api.HttpRequest;
 import com.hibegin.http.server.api.HttpRequestDeCoder;
+import com.hibegin.http.server.api.HttpRequestDecodeListener;
 import com.hibegin.http.server.api.UploadedFile;
 import com.hibegin.http.server.config.ConfigKit;
 import com.hibegin.http.server.config.RequestConfig;
@@ -34,11 +35,13 @@ public class HttpRequestDecoderImpl implements HttpRequestDeCoder {
 
     private static final String CRLF = "\r\n";
     static final String SPLIT = CRLF + CRLF;
+    private static final byte[] EMPTY_BYTES = new byte[0];
     private static final Logger LOGGER = LoggerUtil.getLogger(HttpRequestDecoderImpl.class);
     private static final Pattern DISPOSITION_PARAMETER = Pattern.compile(
             "(?:^|;)\\s*([^=;\\s]+)\\s*=\\s*(?:\"((?:\\\\.|[^\"\\\\])*)\"|([^;]*))");
     private SimpleHttpRequest request;
-    private byte[] inputBytes = new byte[]{};
+    private ByteArrayOutputStream partialHeader;
+    private int delimiterBytes;
     private final RequestConfig requestConfig;
     private final ApplicationContext applicationContext;
     private final ConnectionHandler connectionHandler;
@@ -61,25 +64,40 @@ public class HttpRequestDecoderImpl implements HttpRequestDeCoder {
         return connectionHandler instanceof ReadWriteSelectorHandler ? (ReadWriteSelectorHandler) connectionHandler : null;
     }
 
-    private static int findSequence(byte[] data, byte[] sequence) {
-        if (data == null || sequence == null || data.length < sequence.length) {
-            return -1; // 数据为空或序列长度不足
-        }
-
-        for (int i = 0; i < data.length - sequence.length + 1; i++) {
-            boolean match = true;
-            for (int j = 0; j < sequence.length; j++) {
-                if (data[i + j] != sequence[j]) {
-                    match = false;
-                    break;
-                }
+    private int readHeader(byte[] bytes) throws Exception {
+        int previous = partialHeader == null ? 0 : partialHeader.size();
+        int limit = requestConfig.getMaxRequestHeaderSize();
+        int offset = 0;
+        int matched = delimiterBytes;
+        while (offset < bytes.length && matched < SPLIT.length()) {
+            byte value = bytes[offset++];
+            if (value == SPLIT.charAt(matched)) {
+                matched++;
+            } else {
+                matched = value == '\r' ? 1 : 0;
             }
-            if (match) {
-                return i; // 找到序列的起始索引
+            // A partial CRLF CRLF only counts towards the limit if it stops matching.
+            if (offset - matched > limit - previous) {
+                throw new RequestBodyTooLargeException("The HTTP header exceeds " + limit + " bytes");
             }
         }
-
-        return -1; // 未找到序列
+        if (matched < SPLIT.length()) {
+            if (partialHeader == null) {
+                partialHeader = new ByteArrayOutputStream(bytes.length);
+            }
+            partialHeader.write(bytes, 0, bytes.length);
+            delimiterBytes = matched;
+            return -1;
+        }
+        int length = previous + offset - SPLIT.length();
+        if (partialHeader == null) {
+            parseProtocolHeader(new String(bytes, 0, length));
+        } else {
+            partialHeader.write(bytes, 0, offset);
+            parseProtocolHeader(new String(partialHeader.toByteArray(), 0, length));
+            partialHeader = null;
+        }
+        return offset;
     }
 
     @Override
@@ -96,64 +114,56 @@ public class HttpRequestDecoderImpl implements HttpRequestDeCoder {
             bytes = new byte[byteBuffer.remaining()];
             byteBuffer.slice().get(bytes);
         }
+        int offset = 0;
         if (!headersComplete) {
-            inputBytes = BytesUtil.mergeBytes(inputBytes, bytes);
-            int end = findSequence(inputBytes, SPLIT.getBytes(StandardCharsets.US_ASCII));
-            int maxHeaderSize = requestConfig.getMaxRequestHeaderSize();
-            if ((end < 0 ? inputBytes.length : end) > maxHeaderSize) {
-                throw new RequestBodyTooLargeException("The HTTP header exceeds " + maxHeaderSize + " bytes");
+            offset = readHeader(bytes);
+            if (offset < 0) {
+                return new AbstractMap.SimpleEntry<>(false, ByteBuffer.wrap(EMPTY_BYTES));
             }
-            if (end < 0) {
-                return new AbstractMap.SimpleEntry<>(false, ByteBuffer.allocate(0));
-            }
-            parseProtocolHeader(new String(inputBytes, 0, end));
-            bodyRemaining = getContentLength();
             String transferEncoding = request.getHeader("Transfer-Encoding");
             if (transferEncoding != null && request.method != HttpMethod.CONNECT) {
                 String lastCoding = transferEncoding.substring(transferEncoding.lastIndexOf(',') + 1).trim();
                 if (!"chunked".equalsIgnoreCase(lastCoding) || request.getHeader("Content-Length") != null) {
                     throw new BadRequestException("Invalid request body framing");
                 }
-                chunkedBody = new ChunkedStreamUtils.Framing(requestConfig.getMaxRequestBodySize(), maxHeaderSize);
+                chunkedBody = new ChunkedStreamUtils.Framing(requestConfig.getMaxRequestBodySize(), requestConfig.getMaxRequestHeaderSize());
             }
-            int bodyStart = end + SPLIT.length();
-            bytes = BytesUtil.subBytes(inputBytes, bodyStart, inputBytes.length - bodyStart);
-            inputBytes = new byte[0];
             headersComplete = true;
         }
-        return saveRequestBodyBytes(bytes);
+        return saveRequestBodyBytes(bytes, offset);
     }
 
-    private Map.Entry<Boolean, ByteBuffer> saveRequestBodyBytes(byte[] bytes) throws IOException {
-        boolean connect = request.method == HttpMethod.CONNECT;
+    private Map.Entry<Boolean, ByteBuffer> saveRequestBodyBytes(byte[] bytes, int offset) throws IOException {
+        int available = bytes.length - offset;
         int consumed;
         boolean complete;
         if (chunkedBody != null) {
-            consumed = chunkedBody.consume(bytes);
+            consumed = chunkedBody.consume(bytes, offset);
             complete = chunkedBody.isComplete();
-        } else if (connect) {
-            consumed = bytes.length;
+        } else if (request.method == HttpMethod.CONNECT) {
+            consumed = available;
             complete = true;
         } else {
-            consumed = (int) Math.min(bodyRemaining, bytes.length);
+            consumed = (int) Math.min(bodyRemaining, available);
             bodyRemaining -= consumed;
             complete = bodyRemaining == 0;
         }
         if (consumed > 0) {
-            byte[] body = consumed == bytes.length ? bytes : BytesUtil.subBytes(bytes, 0, consumed);
             try {
-                request.appendRequestBody(body);
+                request.appendRequestBody(bytes, offset, consumed);
             } finally {
-                if (applicationContext.getServerConfig().getHttpRequestDecodeListener() != null) {
-                    applicationContext.getServerConfig().getHttpRequestDecodeListener().decodeRequestBodyBytesAfter(request, body);
+                HttpRequestDecodeListener listener = applicationContext.getServerConfig().getHttpRequestDecodeListener();
+                if (listener != null) {
+                    byte[] body = consumed == bytes.length ? bytes : BytesUtil.subBytes(bytes, offset, consumed);
+                    listener.decodeRequestBodyBytesAfter(request, body);
                 }
             }
         }
         if (!complete) {
-            return new AbstractMap.SimpleEntry<>(false, ByteBuffer.allocate(0));
+            return new AbstractMap.SimpleEntry<>(false, ByteBuffer.wrap(EMPTY_BYTES));
         }
         request.decodeRequestBody();
-        byte[] remaining = BytesUtil.subBytes(bytes, consumed, bytes.length - consumed);
+        byte[] remaining = consumed == available ? EMPTY_BYTES : BytesUtil.subBytes(bytes, offset + consumed, available - consumed);
         return new AbstractMap.SimpleEntry<>(true, ByteBuffer.wrap(remaining));
     }
 
@@ -167,6 +177,9 @@ public class HttpRequestDecoderImpl implements HttpRequestDeCoder {
         request.requestHeaderStr = header;
         request.header.clear();
         String[] protocolHeaderArr = requestLine.split(" ");
+        if (protocolHeaderArr.length < 2 || protocolHeaderArr[1].isEmpty()) {
+            throw new BadRequestException("Missing request target");
+        }
         request.recordHttpVersion(protocolHeaderArr);
         String tUrl = request.uri = protocolHeaderArr[1];
         // just for some proxy-client
@@ -197,7 +210,8 @@ public class HttpRequestDecoderImpl implements HttpRequestDeCoder {
             putHeaderField(header, lineStart, lineEnd);
         }
         request.uri = handleRequestUri(request.uri);
-        if (getContentLength() > getRequest().getRequestConfig().getMaxRequestBodySize()) {
+        bodyRemaining = getContentLength();
+        if (bodyRemaining > requestConfig.getMaxRequestBodySize()) {
             throw new RequestBodyTooLargeException("The Content-Length outside the max upload size " + ConfigKit.getMaxRequestBodySize());
         }
     }
@@ -235,14 +249,27 @@ public class HttpRequestDecoderImpl implements HttpRequestDeCoder {
     }
 
     private void putHeaderField(String header, int start, int end) {
-        for (int i = start; i + 1 < end; i++) {
-            if (header.charAt(i) == ':' && header.charAt(i + 1) == ' ') {
-                String key = header.substring(start, i);
-                String value = header.substring(i + 2, end).trim();
-                request.header.put(key, value);
-                return;
+        int colon = header.indexOf(':', start);
+        if (colon <= start || colon >= end) {
+            throw new BadRequestException("Invalid request header");
+        }
+        String key = header.substring(start, colon);
+        if (key.indexOf(' ') >= 0 || key.indexOf('\t') >= 0) {
+            throw new BadRequestException("Invalid request header name");
+        }
+        int valueStart = colon + 1;
+        while (valueStart < end && (header.charAt(valueStart) == ' ' || header.charAt(valueStart) == '\t')) {
+            valueStart++;
+        }
+        String value = header.substring(valueStart, end).trim();
+        if ("Content-Length".equalsIgnoreCase(key) || "Transfer-Encoding".equalsIgnoreCase(key)) {
+            String previous = request.getHeader(key);
+            if (previous != null) {
+                if ("Content-Length".equalsIgnoreCase(key) && previous.equals(value)) return;
+                throw new BadRequestException("Conflicting request body framing");
             }
         }
+        request.header.put(key, value);
     }
 
     public static String getFileExtension(String filename) {
@@ -328,8 +355,8 @@ public class HttpRequestDecoderImpl implements HttpRequestDeCoder {
 
     @Override
     public void doNext() {
-        //处理完成，清空byte[]
-        inputBytes = new byte[0];
+        partialHeader = null;
+        delimiterBytes = 0;
         request = null;
         headersComplete = false;
         bodyRemaining = 0;

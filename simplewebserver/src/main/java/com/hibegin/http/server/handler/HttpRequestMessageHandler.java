@@ -15,6 +15,7 @@ import com.hibegin.http.server.util.HttpRequestBuilder;
 import java.io.IOException;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.SocketChannel;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -100,5 +101,14 @@ public class HttpRequestMessageHandler {
             throw e;
         }
         receive(connection, bytes, false);
+    }
+
+    /** @deprecated Retained for callers of the 4.2.0 map demonstration. */
+    @Deprecated
+    public static void main(String[] args) {
+        Map<String, String> m = new HashMap<>();
+        String a = m.computeIfAbsent("a", k -> "2");
+        System.out.println("m = " + m);
+        System.out.println("a = " + a);
     }
 }

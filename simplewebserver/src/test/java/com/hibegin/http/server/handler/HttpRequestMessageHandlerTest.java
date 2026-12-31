@@ -97,6 +97,23 @@ public class HttpRequestMessageHandlerTest {
     }
 
     @Test
+    public void queuedEventKeepsItsNameWhenSpilledToDisk() throws Exception {
+        byte[] data = {1, 2, 3};
+        RequestEventStorable event = new RequestEventStorable(config.getPort(), data);
+        String name = event.getTempFileName();
+        assertTrue(name.endsWith(".tmp." + config.getPort()));
+        assertNotEquals(name, new RequestEventStorable(config.getPort(), data).getTempFileName());
+        assertEquals("custom", new RequestEventStorable(data, "custom").getTempFileName());
+        HybridStorage storage = config.getHybridStorage();
+        String key = storage.put(event);
+        assertEquals(name, storage.getTempFileName(key));
+        assertEquals(name, event.getFile().getName());
+        RequestEvent restored = storage.getAndRemove(key);
+        assertArrayEquals(data, restored.getRequestBody());
+        assertEquals(0, temp.getRoot().list().length);
+    }
+
+    @Test
     public void oneWorkerDecodesQueuedFragmentsInOrderAndCanBeScheduledAgain() throws Exception {
         List<String> uris = new ArrayList<>();
         List<String> destroyed = new ArrayList<>();

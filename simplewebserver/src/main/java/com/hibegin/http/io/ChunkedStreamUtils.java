@@ -20,7 +20,7 @@ public class ChunkedStreamUtils {
             if (length < 0) {
                 throw new EOFException("Incomplete chunked body");
             }
-            framing.consume(buffer, length, body);
+            framing.consume(buffer, 0, length, body);
         }
         return body.toByteArray();
     }
@@ -48,15 +48,20 @@ public class ChunkedStreamUtils {
         }
 
         public int consume(byte[] bytes) {
-            return consume(bytes, bytes.length, null);
+            return consume(bytes, 0);
         }
 
-        private int consume(byte[] bytes, int length, ByteArrayOutputStream output) {
-            int offset = 0;
-            while (offset < length && !isComplete()) {
+        /** Returns the number of chunk-framing and payload bytes consumed from offset. */
+        public int consume(byte[] bytes, int offset) {
+            return consume(bytes, offset, bytes.length, null);
+        }
+
+        private int consume(byte[] bytes, int start, int end, ByteArrayOutputStream output) {
+            int offset = start;
+            while (offset < end && !isComplete()) {
                 switch (state) {
                     case DATA:
-                        int count = (int) Math.min(length - offset, dataRemaining);
+                        int count = (int) Math.min(end - offset, dataRemaining);
                         if (output != null) {
                             output.write(bytes, offset, count);
                         }
@@ -78,7 +83,7 @@ public class ChunkedStreamUtils {
                         acceptLineByte(bytes[offset++]);
                 }
             }
-            return offset;
+            return offset - start;
         }
 
         private void acceptLineByte(byte value) {

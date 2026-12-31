@@ -1,5 +1,6 @@
 package com.hibegin.http.server.handler;
 
+import com.hibegin.common.util.LoggerUtil;
 import com.hibegin.http.server.api.HttpRequestDeCoder;
 import com.hibegin.http.server.config.ServerConfig;
 
@@ -8,9 +9,12 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 public class CheckRequestRunnable implements Runnable {
 
+    private static final Logger LOGGER = LoggerUtil.getLogger(CheckRequestRunnable.class);
     private final Set<HttpConnection> connections = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final Map<HttpConnection, SocketChannel> channels = new ConcurrentHashMap<>();
     private final Map<SocketChannel, HttpRequestHandlerRunnable> channelHttpRequestHandlerThreadMap = new ConcurrentHashMap<>();
@@ -52,12 +56,30 @@ public class CheckRequestRunnable implements Runnable {
 
     @Override
     public void run() {
-        connections.forEach(connection -> connection.checkTimeout(serverConfig.getTimeout()));
+        int timeout = serverConfig.getTimeout();
+        long expiresBefore = timeout > 0 ? System.currentTimeMillis() - timeout * 1000L : 0;
+        for (HttpConnection connection : connections) {
+            try {
+                connection.checkTimeout(expiresBefore);
+            } catch (RuntimeException e) {
+                // A failed handler must not cancel future scheduled checks.
+                LOGGER.log(Level.WARNING, "HTTP connection check failed", e);
+                closeConnection(connection);
+            }
+        }
     }
 
     public void closeConnections() {
         stopped = true;
-        connections.forEach(HttpConnection::close);
+        connections.forEach(this::closeConnection);
+    }
+
+    private void closeConnection(HttpConnection connection) {
+        try {
+            connection.close();
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.WARNING, "HTTP connection close failed", e);
+        }
     }
 
     /** The current requests on NIO connections. */

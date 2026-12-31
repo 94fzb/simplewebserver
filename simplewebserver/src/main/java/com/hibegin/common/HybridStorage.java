@@ -32,6 +32,7 @@ public class HybridStorage extends BaseLockObject {
     private final long memoryThreshold; // 内存大小阈值（字节）
     private final String storageDir; // 文件存储目录
     private final AtomicLong keyGenerator = new AtomicLong(0);
+    private final AtomicLong memoryUsage = new AtomicLong();
 
     public HybridStorage(long memoryThreshold, String storageDir) {
         this.memoryThreshold = memoryThreshold;
@@ -59,19 +60,31 @@ public class HybridStorage extends BaseLockObject {
     }
 
     public long getMemoryUsage() {
-        return storage.values().stream().mapToLong(entry -> entry.inMemory ? entry.length : 0).sum();
+        return memoryUsage.get();
     }
 
     public String put(Storable<?> storable) throws Exception {
-        if (memoryThreshold != Long.MAX_VALUE && getMemoryUsage() + storable.length() > memoryThreshold) {
+        long length = storable.length();
+        boolean inMemory = storable.isInMemory();
+        if (inMemory && !reserve(length)) {
             return putToDisk(storable);
         }
-        return doPut(storable);
+        return doPut(new Entry(storable, length, inMemory));
     }
 
-    private String doPut(Storable<?> storable) {
+    // Concurrent producers must not each admit a fragment against the same free space.
+    private boolean reserve(long length) {
+        long used;
+        do {
+            used = memoryUsage.get();
+            if (length > memoryThreshold - used) return false;
+        } while (!memoryUsage.compareAndSet(used, used + length));
+        return true;
+    }
+
+    private String doPut(Entry entry) {
         String key = Long.toString(keyGenerator.incrementAndGet());
-        storage.put(key, new Entry(storable));
+        storage.put(key, entry);
         return key;
     }
 
@@ -82,7 +95,9 @@ public class HybridStorage extends BaseLockObject {
             String fileInfo = Objects.nonNull(tempFile) ? tempFile.toString() : "unknown";
             LOGGER.warning("HybridStorage put " + storable.getClass().getSimpleName() + " temp file:" + fileInfo + " -> to disk ...");
         }
-        return doPut(storable);
+        Entry entry = new Entry(storable, storable.length(), storable.isInMemory());
+        if (entry.inMemory) memoryUsage.addAndGet(entry.length);
+        return doPut(entry);
     }
 
     private Entry acquire(String key) {
@@ -149,13 +164,19 @@ public class HybridStorage extends BaseLockObject {
     }
 
     public void remove(String key) {
-        Entry entry = key == null ? null : storage.remove(key);
+        Entry entry = key == null ? null : detach(key);
         if (entry != null) entry.release();
+    }
+
+    private Entry detach(String key) {
+        Entry entry = storage.remove(key);
+        if (entry != null) entry.detach();
+        return entry;
     }
 
     @SuppressWarnings("unchecked")
     public <T> T getAndRemove(String key) throws Exception {
-        Entry entry = storage.remove(key);
+        Entry entry = detach(key);
         if (entry == null) return null;
         try {
             // Usually there are no other readers. Avoid allocating a shared load on this path.
@@ -169,22 +190,35 @@ public class HybridStorage extends BaseLockObject {
         storage.keySet().forEach(this::remove);
     }
 
-    private static final class Entry {
+    private final class Entry {
         final Storable<?> value;
         final AtomicInteger owners = new AtomicInteger(1);
         final AtomicReference<FutureTask<Object>> loading = new AtomicReference<>();
         volatile long length;
         volatile boolean inMemory;
+        private boolean detached;
 
-        Entry(Storable<?> value) {
+        Entry(Storable<?> value, long length, boolean inMemory) {
             this.value = value;
-            refreshSize();
+            this.length = length;
+            this.inMemory = inMemory;
         }
 
-        // Admission and monitoring must never call a different entry's storage code.
+        // A disk read can finish after removal. Only account for bytes while
+        // this key is attached, and keep all storage I/O outside the monitor.
         private void refreshSize() {
-            length = value.length();
-            inMemory = value.isInMemory();
+            long size = value.length();
+            boolean loaded = value.isInMemory();
+            synchronized (this) {
+                length = size;
+                inMemory = loaded;
+                if (!detached && loaded) memoryUsage.addAndGet(size);
+            }
+        }
+
+        synchronized void detach() {
+            detached = true;
+            if (inMemory) memoryUsage.addAndGet(-length);
         }
 
         boolean retain() {
